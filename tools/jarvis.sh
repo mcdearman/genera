@@ -28,7 +28,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 state="$root/.jarvis"
 mkdir -p "$state"
-port=7860
+port=6006
 
 : "${JL_API_KEY:=${JARVIS_API_KEY:-}}"
 export JL_API_KEY
@@ -106,7 +106,7 @@ case "$action" in
     storage=${2:-300}
     branch=$(git -C "$root" branch --show-current)
     script_id=$(upload_script)
-    jl create --gpu "$gpu" --storage "$storage" --name genera --http-ports "$port" \
+    jl create --gpu "$gpu" --storage "$storage" --name genera \
       --script-id "$script_id" --yes --json > "$state/created.json"
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("machine_id") or d["instance"]["machine_id"])' "$state/created.json" > "$state/instance"
     rm -f "$state/url"
@@ -133,7 +133,7 @@ case "$action" in
     # runs it: for changes to the bootstrap itself (the agent pulls the rest).
     script_id=$(upload_script)
     jl pause "$(instance)" --yes
-    jl resume "$(instance)" --script-id "$script_id" --http-ports "$port" --yes --json > "$state/resumed.json"
+    jl resume "$(instance)" --script-id "$script_id" --yes --json > "$state/resumed.json"
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d=d.get("instance", d); print(d.get("machine_id", ""))' "$state/resumed.json" > "$state/instance.new" || true
     [ -s "$state/instance.new" ] && mv "$state/instance.new" "$state/instance"
     rm -f "$state/url"
