@@ -6,7 +6,13 @@
 # private to the account.
 mkdir -p /home/logs /home/www
 exec >> /home/logs/bootstrap.log 2>&1
-echo "$(date -u +%FT%TZ) bootstrap as $(id -un) in $(pwd), $# args"
+echo "$(date -u +%FT%TZ) bootstrap as $(id -un) in $(pwd), $# args, PATH=$PATH"
+# A startup script may not get a login shell's PATH; the template's Python is
+# often under /opt/conda.
+for profile in /etc/profile /root/.bashrc; do [ -f "$profile" ] && . "$profile" > /dev/null 2>&1; done
+export PATH=/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+command -v python3 > /dev/null || ln -sf "$(command -v python)" /usr/local/bin/python3
+echo "python3: $(command -v python3), python: $(command -v python), git: $(command -v git)"
 branch=@BRANCH@
 token=@TOKEN@
 port=@PORT@

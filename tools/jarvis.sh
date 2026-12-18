@@ -69,6 +69,34 @@ for e in d.get("endpoints") or []:
 
 fetch() { curl -fsSL --retry 3 "$(url)/$1"; }
 
+# Fill in tools/jarvis-bootstrap.sh for this branch and upload it as the
+# account's startup script `genera-<branch>`, replacing an older one; prints
+# its id.
+upload_script() {
+  branch=$(git -C "$root" branch --show-current)
+  [ -s "$state/token" ] || python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$state/token"
+  sed -e "s|@BRANCH@|$branch|" -e "s|@TOKEN@|$(cat "$state/token")|" -e "s|@PORT@|$port|" \
+    "$root/tools/jarvis-bootstrap.sh" > "$state/bootstrap.sh"
+  script_ids() {
+    jl scripts list --json | python3 -c '
+import json, sys
+print(" ".join(str(s["script_id"]) for s in json.load(sys.stdin) if s.get("script_name") == sys.argv[1]))
+' "genera-$branch"
+  }
+  for old in $(script_ids); do jl scripts remove "$old" --yes >/dev/null 2>&1 || jl scripts remove "$old" >/dev/null; done
+  jl scripts add "$state/bootstrap.sh" --name "genera-$branch" --json > "$state/script.json"
+  script_id=$(jl scripts list --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+items = d if isinstance(d, list) else d.get("scripts", d.get("script_meta", []))
+name = sys.argv[1]
+ids = [s.get("script_id", s.get("id")) for s in items if s.get("script_name", s.get("name")) == name]
+print(ids[-1] if ids else "")
+' "genera-$branch")
+  [ -n "$script_id" ] || { echo "could not find the uploaded startup script" >&2; exit 1; }
+  echo "$script_id"
+}
+
 action=${1:-}
 [ $# -gt 0 ] && shift
 
@@ -77,26 +105,7 @@ case "$action" in
     gpu=${1:-RTX-PRO6000}
     storage=${2:-300}
     branch=$(git -C "$root" branch --show-current)
-    [ -s "$state/token" ] || python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$state/token"
-    sed -e "s|@BRANCH@|$branch|" -e "s|@TOKEN@|$(cat "$state/token")|" -e "s|@PORT@|$port|" \
-      "$root/tools/jarvis-bootstrap.sh" > "$state/bootstrap.sh"
-    script_ids() {
-      jl scripts list --json | python3 -c '
-import json, sys
-print(" ".join(str(s["script_id"]) for s in json.load(sys.stdin) if s.get("script_name") == sys.argv[1]))
-' "genera-$branch"
-    }
-    for old in $(script_ids); do jl scripts remove "$old" --yes >/dev/null 2>&1 || jl scripts remove "$old" >/dev/null; done
-    jl scripts add "$state/bootstrap.sh" --name "genera-$branch" --json > "$state/script.json"
-    script_id=$(jl scripts list --json | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-items = d if isinstance(d, list) else d.get("scripts", d.get("script_meta", []))
-name = sys.argv[1]
-ids = [s.get("script_id", s.get("id")) for s in items if s.get("script_name", s.get("name")) == name]
-print(ids[-1] if ids else "")
-' "genera-$branch")
-    [ -n "$script_id" ] || { echo "could not find the uploaded startup script" >&2; exit 1; }
+    script_id=$(upload_script)
     jl create --gpu "$gpu" --storage "$storage" --name genera --http-ports "$port" \
       --script-id "$script_id" --yes --json > "$state/created.json"
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("machine_id") or d["instance"]["machine_id"])' "$state/created.json" > "$state/instance"
@@ -119,6 +128,17 @@ print(ids[-1] if ids else "")
     tail -n 2 "$root/runs/$run/metrics.jsonl"
     ;;
   url) url ;;
+  restart)
+    # Upload the startup script again and pause and resume the instance, which
+    # runs it: for changes to the bootstrap itself (the agent pulls the rest).
+    script_id=$(upload_script)
+    jl pause "$(instance)" --yes
+    jl resume "$(instance)" --script-id "$script_id" --http-ports "$port" --yes --json > "$state/resumed.json"
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d=d.get("instance", d); print(d.get("machine_id", ""))' "$state/resumed.json" > "$state/instance.new" || true
+    [ -s "$state/instance.new" ] && mv "$state/instance.new" "$state/instance"
+    rm -f "$state/url"
+    echo "instance $(instance) restarted"
+    ;;
   pause|destroy)
     jl "$action" "$(instance)" --yes
     rm -f "$state/url"
