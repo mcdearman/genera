@@ -76,20 +76,30 @@ same config again resumes from the checkpoint.
 
 ### On a Jarvis Labs GPU
 
-`tools/jarvis.sh` creates the instance with Jarvis Labs' `jl` CLI and sets it
-up. It then runs collection and training there in tmux and copies results
-back. It needs the API key in `JARVIS_API_KEY` or `JL_API_KEY`.
+`tools/jarvis.sh` drives a Jarvis Labs instance without SSH, because the
+cloud sessions that develop Genera can only make HTTPS requests. `up` uploads
+a startup script (`tools/jarvis-bootstrap.sh`, filled in with the branch and a
+random token) that clones this repository from GitHub and starts
+`tools/jarvis-agent.sh`. The agent installs Meadow and MeadowTorch, pulls the
+branch every minute, runs the jobs listed in `jarvis/jobs.txt` that have not
+run yet, and serves its logs and runs on port 6006 under the token. It needs
+the API key in `JARVIS_API_KEY` or `JL_API_KEY`.
 
 ```sh
-tools/jarvis.sh up A100            # create the instance, register an SSH key
-tools/jarvis.sh setup              # Rust, Meadow, MeadowTorch and its shim
-tools/jarvis.sh push               # this checkout's branch
-tools/jarvis.sh collect configs/collect-openimages.json
-tools/jarvis.sh train configs/dit-s-64.json
-tools/jarvis.sh status             # or: tools/jarvis.sh logs dit-s-64
-tools/jarvis.sh pull dit-s-64      # checkpoint, samples, metrics
+tools/jarvis.sh up A100-80GB       # create the instance with the startup script
+# add jobs to jarvis/jobs.txt, commit, push: the agent picks them up
+tools/jarvis.sh status             # running job, finished jobs, GPU
+tools/jarvis.sh logs train-1       # the end of a job's log
+tools/jarvis.sh pull dit-s-64      # metrics and sample grids
 tools/jarvis.sh pause              # stop paying for the GPU
 ```
+
+**Status:** not working yet. On the first attempts (2026-12-18) the startup
+script never seemed to run: nothing answered on the instance's 6006 or 7860
+endpoints (HTTP 502). Jarvis Labs doesn't document how startup scripts run.
+The instance's own JupyterLab, whose password is shown only in the Jarvis
+Labs dashboard, can show `/home/logs/bootstrap.log` and run the bootstrap by
+hand. From a machine with SSH, `jl ssh <id>` does the same.
 
 ## Configs
 
