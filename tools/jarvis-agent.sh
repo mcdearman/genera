@@ -63,7 +63,7 @@ serve() {
   ln -sfn /home/genera/runs /home/www/runs
   ln -sfn /home/jobs /home/www/jobs
   pgrep -f jarvis_serve.py >/dev/null ||
-    nohup python3 /home/genera/tools/jarvis_serve.py /home/www "$token" "$port" > /home/logs/serve.log 2>&1 &
+    (setsid nohup python3 /home/genera/tools/jarvis_serve.py /home/www "$token" "$port" > /home/logs/serve.log 2>&1 < /dev/null &)
 }
 
 status() {

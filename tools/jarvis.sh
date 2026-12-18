@@ -55,8 +55,13 @@ import json, sys
 d = json.load(sys.stdin)
 d = d.get("instance", d)
 for e in d.get("endpoints") or []:
-    print(e.rstrip("/")); break
-' > "$state/url"
+    print(e.rstrip("/"))
+' > "$state/endpoints"
+    # Which endpoint is the agent's port is not documented: take the one that
+    # answers under the token.
+    for e in $(cat "$state/endpoints"); do
+      if curl -fsS -o /dev/null "$e/$(cat "$state/token")/logs/" 2>/dev/null; then echo "$e" > "$state/url"; break; fi
+    done
   fi
   [ -s "$state/url" ] || { rm -f "$state/url"; echo "the instance has no HTTP endpoint yet" >&2; exit 1; }
   echo "$(cat "$state/url")/$(cat "$state/token")"
@@ -73,22 +78,8 @@ case "$action" in
     storage=${2:-300}
     branch=$(git -C "$root" branch --show-current)
     [ -s "$state/token" ] || python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$state/token"
-    cat > "$state/bootstrap.sh" <<EOF
-#!/bin/bash
-# genera's startup script: fetch the repository and hand over to its agent.
-mkdir -p /home/logs
-exec >> /home/logs/bootstrap.log 2>&1
-branch=\${1:-$branch}
-token=\${2:?token}
-command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git)
-if [ -d /home/genera/.git ]; then
-  git -C /home/genera fetch -q origin "\$branch" && git -C /home/genera reset -q --hard FETCH_HEAD
-else
-  git clone -q -b "\$branch" https://github.com/mcdearman/genera /home/genera
-fi
-pkill -f jarvis-agent.sh; pkill -f jarvis_serve.py
-nohup bash /home/genera/tools/jarvis-agent.sh "\$branch" "\$token" $port >> /home/logs/agent.log 2>&1 &
-EOF
+    sed -e "s|@BRANCH@|$branch|" -e "s|@TOKEN@|$(cat "$state/token")|" -e "s|@PORT@|$port|" \
+      "$root/tools/jarvis-bootstrap.sh" > "$state/bootstrap.sh"
     script_ids() {
       jl scripts list --json | python3 -c '
 import json, sys
@@ -107,7 +98,7 @@ print(ids[-1] if ids else "")
 ' "genera-$branch")
     [ -n "$script_id" ] || { echo "could not find the uploaded startup script" >&2; exit 1; }
     jl create --gpu "$gpu" --storage "$storage" --name genera --http-ports "$port" \
-      --script-id "$script_id" --script-args "$branch $(cat "$state/token")" --yes --json > "$state/created.json"
+      --script-id "$script_id" --yes --json > "$state/created.json"
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("machine_id") or d["instance"]["machine_id"])' "$state/created.json" > "$state/instance"
     rm -f "$state/url"
     echo "instance $(instance) on $gpu, branch $branch: $(url)"
