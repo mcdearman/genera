@@ -1,34 +1,34 @@
 #!/bin/sh
-# Train on a Jarvis Labs GPU instance, driven from this machine.
+# Train on a Jarvis Labs GPU instance, with no SSH: the instance drives itself.
 #
-#   tools/jarvis.sh up [GPU] [STORAGE_GB]   create the instance (default A100, 300 GB), register an SSH key
-#   tools/jarvis.sh setup                   install Rust, Meadow, MeadowTorch and its shim on it
-#   tools/jarvis.sh push                    send this checkout's HEAD to it
-#   tools/jarvis.sh collect <config>        build the dataset there, in tmux session `collect`
-#   tools/jarvis.sh train <config>          train there, in a tmux session named after the config
-#   tools/jarvis.sh status                  sessions running, their last lines, the GPU
-#   tools/jarvis.sh logs <session>          follow a session's log
-#   tools/jarvis.sh pull <run name>         copy runs/<run name>/ back (checkpoint, samples, metrics)
-#   tools/jarvis.sh ssh                     a shell on the instance
+#   tools/jarvis.sh up [GPU] [STORAGE_GB]   create the instance (default RTX-PRO6000, 300 GB)
+#   tools/jarvis.sh status                  the instance's status.json: running job, finished ones, GPU
+#   tools/jarvis.sh logs <job> [lines]      the end of a job's log (or `agent`, `setup-meadow`, ...)
+#   tools/jarvis.sh get <path> [out]        fetch a file the instance serves (e.g. runs/x/metrics.jsonl)
+#   tools/jarvis.sh pull <run name>         copy runs/<run>/ back: metrics, config, samples (not checkpoints)
+#   tools/jarvis.sh url                     the instance's file server
 #   tools/jarvis.sh pause | resume | destroy
 #
-# A typical first run:
+# How it works: `up` uploads a startup script to Jarvis Labs that clones this
+# repository from GitHub at the current branch and starts
+# tools/jarvis-agent.sh. The agent installs Meadow and MeadowTorch, pulls the
+# branch every minute, and runs the jobs listed in jarvis/jobs.txt that have
+# not run yet. So to run something, add a line to jarvis/jobs.txt, commit and
+# push the branch:
 #
-#   tools/jarvis.sh up && tools/jarvis.sh setup && tools/jarvis.sh push
-#   tools/jarvis.sh collect configs/collect-openimages.json   # about an hour
-#   tools/jarvis.sh train configs/dit-s-64.json
-#   tools/jarvis.sh pull dit-s-64
-#   tools/jarvis.sh pause                                     # stop paying for the GPU
+#   collect-1 collect configs/collect-openimages.json
+#   train-1 train configs/dit-s-64.json
 #
-# Needs the Jarvis Labs API key in JL_API_KEY or JARVIS_API_KEY, Python 3.10+
-# (for the `jl` CLI, installed into .jarvis/venv on first use), ssh and rsync.
-# The instance id is kept in .jarvis/instance. Everything on the instance lives
-# under /home, the part of a Jarvis Labs container that survives a pause.
+# The agent serves its logs and runs over the instance's HTTPS endpoint, under
+# a random token kept in .jarvis/token; `status`, `logs`, `get` and `pull` read
+# from there. Needs the Jarvis Labs API key in JL_API_KEY or JARVIS_API_KEY,
+# Python 3.10+ (the `jl` CLI goes into .jarvis/venv on first use) and curl.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 state="$root/.jarvis"
 mkdir -p "$state"
+port=6006
 
 : "${JL_API_KEY:=${JARVIS_API_KEY:-}}"
 export JL_API_KEY
@@ -47,97 +47,94 @@ instance() {
   cat "$state/instance"
 }
 
-# The instance's SSH command, as Jarvis Labs gives it (`ssh -p PORT root@HOST`).
-ssh_command() {
-  jl ssh "$(instance)" --print-command
+# The HTTPS endpoint Jarvis Labs gives the agent's port, with the token.
+url() {
+  if [ ! -s "$state/url" ]; then
+    jl get "$(instance)" --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+d = d.get("instance", d)
+for e in d.get("endpoints") or []:
+    print(e.rstrip("/")); break
+' > "$state/url"
+  fi
+  [ -s "$state/url" ] || { rm -f "$state/url"; echo "the instance has no HTTP endpoint yet" >&2; exit 1; }
+  echo "$(cat "$state/url")/$(cat "$state/token")"
 }
 
-remote() {
-  # shellcheck disable=SC2046
-  $(ssh_command) -o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new "$@"
-}
-
-# `-e` for rsync: the SSH command without the destination.
-rsync_ssh() {
-  ssh_command | awk '{ for (i = 1; i < NF; i++) printf "%s ", $i; print "-o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new" }'
-}
-
-destination() { ssh_command | awk '{ print $NF }'; }
+fetch() { curl -fsSL --retry 3 "$(url)/$1"; }
 
 action=${1:-}
 [ $# -gt 0 ] && shift
 
 case "$action" in
   up)
-    gpu=${1:-A100}
+    gpu=${1:-RTX-PRO6000}
     storage=${2:-300}
-    key="$HOME/.ssh/id_ed25519"
-    [ -f "$key" ] || ssh-keygen -q -t ed25519 -N "" -f "$key"
-    if ! jl ssh-key list --json 2>/dev/null | grep -q "$(cut -d' ' -f2 "$key.pub")"; then
-      jl ssh-key add "$key.pub" --name "genera-$(hostname)"
-    fi
-    jl create --gpu "$gpu" --storage "$storage" --name genera --yes --json > "$state/created.json"
-    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["machine_id"])' "$state/created.json" > "$state/instance"
-    echo "instance $(instance) is running: $(ssh_command)"
-    ;;
-  setup)
-    remote 'bash -s' <<'REMOTE'
-set -eu
-export CARGO_HOME=/home/.cargo RUSTUP_HOME=/home/.rustup MEADOW_HOME=/home/.meadow
-command -v tmux >/dev/null || (apt-get update -qq && apt-get install -y -qq tmux rsync imagemagick >/dev/null)
-command -v convert >/dev/null || (apt-get update -qq && apt-get install -y -qq imagemagick >/dev/null)
-[ -x /home/.cargo/bin/cargo ] || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null
-export PATH=/home/.cargo/bin:/home/.meadow/bin:$PATH
-[ -d /home/meadow ] || git clone -q https://github.com/meadow-lang/meadow /home/meadow
-(cd /home/meadow && git pull -q && scripts/install.sh --no-modify-path) > /home/setup-meadow.log 2>&1 || { tail -20 /home/setup-meadow.log; exit 1; }
-[ -d /home/MeadowTorch ] || git clone -q https://github.com/meadow-lang/MeadowTorch /home/MeadowTorch
-cd /home/MeadowTorch && git pull -q
-# Meadow dropped its float operators (`+.`, `<.`, ...); until MeadowTorch's
-# own fix is merged, apply it here. Idempotent.
-sed -i -E 's/ (\+|-|\*|\/|<|>)\. / \1 /g' src/Lib.mw
-export LIBTORCH=$(python -c 'import os, torch; print(os.path.dirname(torch.__file__))')
-PREFIX=/home/.local shim/build.sh test 2>&1 | tail -1
-PREFIX=/home/.local shim/build.sh install 2>&1 | tail -1
-mkdir -p /home/git /home/logs
-[ -d /home/git/genera.git ] || git init -q --bare /home/git/genera.git
-nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-meadow --version
-REMOTE
-    ;;
-  push)
     branch=$(git -C "$root" branch --show-current)
-    GIT_SSH_COMMAND="$(rsync_ssh)" git -C "$root" push -q -f "$(destination):/home/git/genera.git" "$branch"
-    remote "[ -d /home/genera ] || git clone -q /home/git/genera.git -b $branch /home/genera; cd /home/genera && git fetch -q origin && git checkout -q $branch && git reset -q --hard origin/$branch && git log --oneline -1"
+    [ -s "$state/token" ] || python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$state/token"
+    cat > "$state/bootstrap.sh" <<EOF
+#!/bin/bash
+# genera's startup script: fetch the repository and hand over to its agent.
+mkdir -p /home/logs
+exec >> /home/logs/bootstrap.log 2>&1
+branch=\${1:-$branch}
+token=\${2:?token}
+command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git)
+if [ -d /home/genera/.git ]; then
+  git -C /home/genera fetch -q origin "\$branch" && git -C /home/genera reset -q --hard FETCH_HEAD
+else
+  git clone -q -b "\$branch" https://github.com/mcdearman/genera /home/genera
+fi
+pkill -f jarvis-agent.sh; pkill -f jarvis_serve.py
+nohup bash /home/genera/tools/jarvis-agent.sh "\$branch" "\$token" $port >> /home/logs/agent.log 2>&1 &
+EOF
+    jl scripts add "$state/bootstrap.sh" --name "genera-$branch" --json > "$state/script.json"
+    script_id=$(jl scripts list --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+items = d if isinstance(d, list) else d.get("scripts", d.get("script_meta", []))
+name = sys.argv[1]
+ids = [s.get("script_id", s.get("id")) for s in items if s.get("script_name", s.get("name")) == name]
+print(ids[-1] if ids else "")
+' "genera-$branch")
+    [ -n "$script_id" ] || { echo "could not find the uploaded startup script" >&2; exit 1; }
+    jl create --gpu "$gpu" --storage "$storage" --name genera --http-ports "$port" \
+      --script-id "$script_id" --script-args "$branch $(cat "$state/token")" --yes --json > "$state/created.json"
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("machine_id") or d["instance"]["machine_id"])' "$state/created.json" > "$state/instance"
+    rm -f "$state/url"
+    echo "instance $(instance) on $gpu, branch $branch: $(url)"
     ;;
-  collect|train)
-    config=${1:?"usage: tools/jarvis.sh $action <config>"}
-    session=$action
-    [ "$action" = train ] && session=$(basename "$config" .json)
-    env='export PATH=/home/.cargo/bin:/home/.meadow/bin:$PATH MEADOW_HOME=/home/.meadow MEADOW_THREADS=1 MEADOW_TORCH_LIB=/home/.local/lib/libmeadow_torch.so'
-    remote "tmux new-session -d -s $session '$env; cd /home/genera && meadow run . -- $action $config > /home/logs/$session.log 2>&1; echo EXIT \$? >> /home/logs/$session.log' && echo started $session"
-    ;;
-  status)
-    remote 'tmux ls 2>/dev/null | cut -d: -f1 | tr "\n" " "; echo; for log in /home/logs/*.log; do [ -f "$log" ] && echo "$(basename $log .log): $(tail -1 $log | cut -c1-160)"; done; nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader'
-    ;;
-  logs)
-    remote "tail -n 40 -f /home/logs/${1:?usage: tools/jarvis.sh logs <session>}.log"
+  status) fetch status.json; echo ;;
+  logs) fetch "logs/${1:?usage: tools/jarvis.sh logs <job>}.log" | tail -n "${2:-40}" ;;
+  get)
+    if [ $# -gt 1 ]; then fetch "$1" > "$2"; else fetch "$1"; fi
     ;;
   pull)
     run=${1:?"usage: tools/jarvis.sh pull <run name>"}
-    mkdir -p "$root/runs/$run"
-    rsync -a -e "$(rsync_ssh)" "$(destination):/home/genera/runs/$run/" "$root/runs/$run/"
-    ls "$root/runs/$run" "$root/runs/$run/samples" | tail -5
+    mkdir -p "$root/runs/$run/samples"
+    for f in config.json metrics.jsonl; do fetch "runs/$run/$f" > "$root/runs/$run/$f" || true; done
+    fetch "runs/$run/samples/" | grep -oE 'href="[^"]+\.png"' | cut -d'"' -f2 | while read -r png; do
+      [ -f "$root/runs/$run/samples/$png" ] || fetch "runs/$run/samples/$png" > "$root/runs/$run/samples/$png"
+    done
+    ls "$root/runs/$run/samples" | tail -3
+    tail -n 2 "$root/runs/$run/metrics.jsonl"
     ;;
-  ssh)
-    # shellcheck disable=SC2046
-    exec $(ssh_command)
-    ;;
-  pause|resume|destroy)
+  url) url ;;
+  pause|destroy)
     jl "$action" "$(instance)" --yes
+    rm -f "$state/url"
     [ "$action" = destroy ] && rm -f "$state/instance"
     ;;
+  resume)
+    jl resume "$(instance)" --yes --json > "$state/resumed.json"
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("machine_id") or d.get("instance", {}).get("machine_id", ""))' "$state/resumed.json" > "$state/instance.new" || true
+    [ -s "$state/instance.new" ] && mv "$state/instance.new" "$state/instance"
+    rm -f "$state/url"
+    url
+    ;;
   *)
-    sed -n '2,15p' "$0"
+    sed -n '2,28p' "$0"
     exit 1
     ;;
 esac

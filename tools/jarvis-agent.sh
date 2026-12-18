@@ -1,0 +1,136 @@
+#!/bin/bash
+# The Jarvis Labs side of tools/jarvis.sh: runs on the GPU instance, needs no
+# SSH from the machine driving it.
+#
+#   jarvis-agent.sh <branch> <token> [port]
+#
+# The instance's startup script (tools/jarvis.sh `bootstrap`) clones this
+# repository from GitHub and starts this. It then:
+#
+# 1. installs Rust, Meadow, MeadowTorch and its shim under /home (once; /home
+#    survives a pause),
+# 2. serves /home/www read-only on `port`, under /<token>/: the logs, every
+#    run's metrics, samples and checkpoints, and status.json,
+# 3. every minute pulls `branch` and runs the jobs in jarvis/jobs.txt that have
+#    not run yet, one at a time, in file order.
+#
+# jobs.txt: one job per line, `<id> <command...>`, where the command is
+#   collect <config> | train <config> | sample <args...>   (meadow run . -- ...)
+#   sh <shell command>                                     (in /home/genera)
+#   stop <id>                                              (kill a running job)
+# Blank lines and lines starting with # are skipped. A job's id is never reused:
+# its exit code is kept in /home/jobs/<id>.exit and its output in
+# /home/logs/<id>.log.
+set -u
+branch=${1:?branch}
+token=${2:?token}
+port=${3:-6006}
+
+export CARGO_HOME=/home/.cargo RUSTUP_HOME=/home/.rustup MEADOW_HOME=/home/.meadow
+export PATH=/home/.cargo/bin:/home/.meadow/bin:$PATH
+export MEADOW_THREADS=1 MEADOW_TORCH_LIB=/home/.local/lib/libmeadow_torch.so
+mkdir -p /home/logs /home/jobs /home/www
+note() { echo "$(date -u +%FT%TZ) $*"; }
+
+setup() {
+  note "setup: start"
+  command -v tmux >/dev/null && command -v convert >/dev/null ||
+    (apt-get update -qq && apt-get install -y -qq tmux rsync imagemagick curl git >/dev/null)
+  [ -x /home/.cargo/bin/cargo ] || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null
+  if ! command -v meadow >/dev/null; then
+    [ -d /home/meadow ] || git clone -q https://github.com/meadow-lang/meadow /home/meadow
+    (cd /home/meadow && git pull -q && scripts/install.sh --no-modify-path) > /home/logs/setup-meadow.log 2>&1 ||
+      { note "setup: meadow failed"; tail -20 /home/logs/setup-meadow.log; return 1; }
+  fi
+  if [ ! -f /home/.local/lib/libmeadow_torch.so ]; then
+    [ -d /home/MeadowTorch ] || git clone -q https://github.com/meadow-lang/MeadowTorch /home/MeadowTorch
+    cd /home/MeadowTorch && git pull -q
+    # Meadow dropped its float operators (`+.`, `<.`, ...); until MeadowTorch's
+    # own fix is merged, apply it here. Idempotent.
+    sed -i -E 's/ (\+|-|\*|\/|<|>)\. / \1 /g' src/Lib.mw
+    LIBTORCH=$(python -c 'import os, torch; print(os.path.dirname(torch.__file__))')
+    export LIBTORCH
+    PREFIX=/home/.local shim/build.sh install > /home/logs/setup-shim.log 2>&1 ||
+      { note "setup: shim failed"; tail -20 /home/logs/setup-shim.log; return 1; }
+  fi
+  # Genera's Meadow.toml finds MeadowTorch beside it.
+  [ -e /home/MeadowTorch ] || return 1
+  note "setup: done ($(meadow --version 2>&1 | head -1))"
+}
+
+serve() {
+  ln -sfn /home/logs /home/www/logs
+  ln -sfn /home/genera/runs /home/www/runs
+  ln -sfn /home/jobs /home/www/jobs
+  pgrep -f jarvis_serve.py >/dev/null ||
+    nohup python3 /home/genera/tools/jarvis_serve.py /home/www "$token" "$port" > /home/logs/serve.log 2>&1 &
+}
+
+status() {
+  {
+    echo "{"
+    echo "\"time\": \"$(date -u +%FT%TZ)\","
+    echo "\"head\": \"$(git -C /home/genera log --oneline -1 | sed 's/"/\\"/g')\","
+    echo "\"running\": \"$(cat /home/jobs/running 2>/dev/null)\","
+    echo "\"gpu\": \"$(nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null | tr '\n' ' ')\","
+    echo "\"disk\": \"$(df -h /home | tail -1 | awk '{print $3 " used of " $2}')\","
+    echo "\"done\": {"
+    first=1
+    for f in /home/jobs/*.exit; do
+      [ -f "$f" ] || continue
+      [ $first = 1 ] || echo ","
+      first=0
+      printf '"%s": %s' "$(basename "$f" .exit)" "$(cat "$f")"
+    done
+    echo "}}"
+  } > /home/www/status.json.tmp && mv /home/www/status.json.tmp /home/www/status.json
+}
+
+pull() {
+  cd /home/genera && git fetch -q origin "$branch" && git reset -q --hard FETCH_HEAD
+}
+
+# Start the next job if none is running.
+tick() {
+  local running
+  running=$(cat /home/jobs/running 2>/dev/null)
+  if [ -n "$running" ] && ! tmux has-session -t "job-$running" 2>/dev/null; then
+    rm -f /home/jobs/running
+    running=""
+  fi
+  [ -f /home/genera/jarvis/jobs.txt ] || return 0
+  while read -r id cmd rest; do
+    case "$id" in ''|'#'*) continue ;; esac
+    [ -f "/home/jobs/$id.exit" ] && continue
+    if [ "$cmd" = stop ]; then
+      tmux kill-session -t "job-$rest" 2>/dev/null && note "stopped $rest"
+      echo 143 > "/home/jobs/$rest.exit"
+      echo 0 > "/home/jobs/$id.exit"
+      continue
+    fi
+    [ "$id" = "$running" ] && return 0
+    [ -n "$running" ] && return 0
+    local line
+    case "$cmd" in
+      sh) line="$rest" ;;
+      *) line="meadow run . -- $cmd $rest" ;;
+    esac
+    note "start $id: $line"
+    printf '%s\n' "$line" > "/home/jobs/$id.cmd"
+    echo "$id" > /home/jobs/running
+    tmux new-session -d -s "job-$id" "cd /home/genera && ( $line ) > /home/logs/$id.log 2>&1; echo \$? > /home/jobs/$id.exit"
+    return 0
+  done < /home/genera/jarvis/jobs.txt
+}
+
+pull
+mkdir -p /home/genera/runs
+serve
+until setup; do note "setup: retrying in 5 minutes"; sleep 300; done
+while true; do
+  pull || note "pull failed"
+  serve
+  tick
+  status
+  sleep 60
+done
