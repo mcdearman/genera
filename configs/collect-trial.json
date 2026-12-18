@@ -1,0 +1,12 @@
+{
+  "collect": {
+    "out": "data/trial",
+    "split": "validation",
+    "image_size": 64,
+    "per_class": 6,
+    "limit_classes": 20,
+    "shard_size": 64,
+    "parallel": 16,
+    "converters": 4
+  }
+}

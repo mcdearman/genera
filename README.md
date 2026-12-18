@@ -1,0 +1,141 @@
+# Genera
+
+Generative models for images, and later 3D models and renderable scenes,
+written in [Meadow](https://github.com/meadow-lang/meadow) on PyTorch through
+[MeadowTorch](https://github.com/meadow-lang/MeadowTorch).
+
+The first stage is a class-conditional image generator trained from scratch on
+photos of everyday objects, animals, food, places and actions.
+[ROADMAP.md](ROADMAP.md) covers the stages after it: text prompts, latent
+models at higher resolution, editing images from instructions, and 3D.
+
+## The model
+
+A diffusion transformer on pixels, with the techniques today's image
+generators share, at a size one GPU trains:
+
+- **Rectified flow** (SD3, FLUX): straight paths between noise and image,
+  sampled with Heun's method, with logit-normal training times.
+- **x-prediction with a velocity loss** (JiT, "Back to Basics", Li & He 2025):
+  the network predicts the clean image. This is what lets a plain transformer
+  work directly on pixel patches with no autoencoder.
+- **DiT blocks with adaLN-Zero** (Peebles & Xie): time and class modulate each
+  block through a scale, shift and gate, and the gates start at zero.
+- **2D rotary positions, QK-norm, SwiGLU** (FLUX, SD3, LLaMA).
+- **Classifier-free guidance**: 10% of labels are dropped in training.
+- **EMA weights**, warmup, gradient clipping and horizontal flips.
+
+`src/Dit.mw` is the network, `src/Flow.mw` the objective and sampler,
+`src/Train.mw` the training loop.
+
+## The dataset
+
+`collect` builds it from [Open Images V7](https://storage.googleapis.com/openimages/web/index.html):
+nine million Flickr photos under CC BY 2.0, with labels people have verified.
+`src/Categories.mw` picks 369 categories in ten groups: animals, food,
+household items, objects, clothing, vehicles, places, nature, actions (running,
+cooking, surfing, hugging…) and people. All of them are Open Images labels, and
+the collector reports any it can't find. It takes up to
+`per_class` photos of each category, balanced across categories. It
+center-crops and resizes them, then writes safetensors shards of uint8 images
+with their labels. Each shard keeps its image ids, so attribution can be
+recovered. At the default 400 per category that is up to about 148k photos
+at 128 px, about 7 GB.
+
+The photos are by their Flickr authors under CC BY 2.0. Anything shared that
+is built from the collected data needs their attribution, which Open Images'
+image metadata records per image id.
+
+## Running it
+
+You need Meadow built from source (`scripts/install.sh` in a Meadow checkout),
+a C++20 compiler, curl and ImageMagick. You also need MeadowTorch checked out
+**beside this repository** as `../MeadowTorch`, with its shim built against a
+libtorch:
+
+```sh
+git clone https://github.com/meadow-lang/MeadowTorch ../MeadowTorch
+LIBTORCH=/path/to/libtorch ../MeadowTorch/shim/build.sh install
+```
+
+Then:
+
+```sh
+meadow test                                                     # unit tests (CPU)
+meadow run . -- collect configs/collect-trial.json             # 120 photos, a few seconds
+meadow run . -- train configs/smoke-cpu.json                    # a 40-step check on CPU
+meadow run . -- collect configs/collect-openimages.json         # the real dataset (up to ~148k photos)
+meadow run . -- train configs/dit-s-64.json                     # train, or resume a run
+meadow run . -- sample runs/dit-s-64 16 dog "hot air balloon"   # images of named classes
+meadow run . -- classes data/openimages-128                     # the class names
+```
+
+A run writes `runs/<name>/metrics.jsonl`, sample grids in `samples/`, and
+`checkpoint.safetensors`, which holds the weights and their EMA. Running the
+same config again resumes from the checkpoint.
+
+### On a Jarvis Labs GPU
+
+`tools/jarvis.sh` creates the instance with Jarvis Labs' `jl` CLI and sets it
+up. It then runs collection and training there in tmux and copies results
+back. It needs the API key in `JARVIS_API_KEY` or `JL_API_KEY`.
+
+```sh
+tools/jarvis.sh up A100            # create the instance, register an SSH key
+tools/jarvis.sh setup              # Rust, Meadow, MeadowTorch and its shim
+tools/jarvis.sh push               # this checkout's branch
+tools/jarvis.sh collect configs/collect-openimages.json
+tools/jarvis.sh train configs/dit-s-64.json
+tools/jarvis.sh status             # or: tools/jarvis.sh logs dit-s-64
+tools/jarvis.sh pull dit-s-64      # checkpoint, samples, metrics
+tools/jarvis.sh pause              # stop paying for the GPU
+```
+
+## Configs
+
+| config                     | what                                                       |
+| -------------------------- | ---------------------------------------------------------- |
+| `collect-trial.json`       | 20 categories, 6 photos each, from the validation split    |
+| `collect-openimages.json`  | all categories, 400 each, 128 px, from the training split  |
+| `smoke-cpu.json`           | a tiny model for 40 steps on the trial data                |
+| `learn-cpu.json`           | a small model for 2000 steps on the trial data             |
+| `dit-s-64.json`            | DiT-S (~32M params), 64 px, patch 4: the first GPU run     |
+| `dit-b-128.json`           | DiT-B (~130M params), 128 px, patch 8                      |
+
+## Layout
+
+| file                    | what it does                                           |
+| ----------------------- | ------------------------------------------------------ |
+| `src/Main.mw`           | the commands                                           |
+| `src/Categories.mw`     | the categories the dataset is made of                  |
+| `src/Collect.mw`        | building the dataset from Open Images                  |
+| `src/Data.mw`           | loading it, and drawing batches                        |
+| `src/Dit.mw`            | the diffusion transformer                              |
+| `src/Flow.mw`           | rectified flow: the loss and the sampler               |
+| `src/Train.mw`          | training, checkpoints, sampling a run                  |
+| `src/Nn.mw`             | tensor helpers MeadowTorch has no single call for      |
+| `src/Safetensors.mw`    | writing `.safetensors` files                           |
+| `src/Images.mw`         | writing PNG grids                                      |
+| `tools/jarvis.sh`       | training on Jarvis Labs                                |
+
+## What MeadowTorch does not have yet
+
+These have been requested upstream. Genera works around them for now, and
+each workaround is marked where it is used:
+
+- **Saving weights.** `Safetensors.mw` writes the files itself, through Meadow
+  lists. That is slow for large models.
+- **Setting the learning rate.** Warmup is done by scaling each AdamW update,
+  which is exact. A resumed run starts the optimizer's moments afresh.
+- **bf16 autocast and TF32.** Training runs in strict FP32 until then, which
+  is several times slower on an A100 than it needs to be.
+- **uint8 tensors and byte transfer.** Shards load as int64 for a moment.
+- **`permute`, `clamp`, `silu`, RMSNorm, grad-norm clipping, in-place lerp.**
+  These are composed from existing calls in `Nn.mw`.
+- **Convolutions**, which the latent autoencoder needs (see the roadmap).
+
+Current Meadow (0.5.0-dev) also dropped the `+.`-style float operators that
+MeadowTorch 0.7.0 still uses. Until MeadowTorch has the fix, replace them in
+`../MeadowTorch/src/Lib.mw` with
+`sed -i -E 's/ (\+|-|\*|\/|<|>)\. / \1 /g' src/Lib.mw`.
+`tools/jarvis.sh setup` does this on the GPU instance.

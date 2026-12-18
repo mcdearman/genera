@@ -1,0 +1,107 @@
+-- Categories: what the first dataset is made of. Ordinary objects, animals,
+-- food, vehicles, places, scenes and actions, as Open Images names them in its
+-- image-level labels (`name`), with the plain words a caption would use
+-- (`caption`), which a text-conditioned model will train on later.
+--
+-- Every name here is checked against Open Images V7's class list when the
+-- collector runs; one it does not know is reported and skipped.
+
+use Std.Collections.Vector as V
+use Std.String as S
+
+fun c (group : String) (name : String) = { group, name, caption = toLowerName name }
+
+-- The caption for a name, where Open Images' differs from the plain word.
+fun toLowerName (name : String) =
+  match name with
+  | "Cattle" -> "cow"
+  | "Bat (Animal)" -> "bat"
+  | "Rock dove" -> "pigeon"
+  | "Peafowl" -> "peacock"
+  | "Lemon (plant)" -> "lemon"
+  | "Fire apparatus" -> "fire engine"
+  | "Basketball (Ball)" -> "basketball"
+  | "Bridge (structure)" -> "bridge"
+  | "Equestrianism" -> "horse riding"
+  | "Human face" -> "face"
+  | "Cabinetry" -> "cabinets"
+  | "Swimwear" -> "swimsuit"
+  | "Dance" -> "dancing"
+  | "Smile" -> "smiling"
+  | "Laugh" -> "laughing"
+  | "Sleep" -> "sleeping"
+  | "Play" -> "playing"
+  | "Hug" -> "hugging"
+  | "Kiss" -> "kissing"
+  | other -> S.toLower other
+
+fun group (name : String) (names : [String]) = V.map (c name) names
+
+def all =
+  V.concat [
+    group "animal" [
+      "Dog", "Cat", "Horse", "Cattle", "Sheep", "Goat", "Pig", "Chicken", "Duck", "Goose", "Rabbit",
+      "Hamster", "Mouse", "Squirrel", "Deer", "Fox", "Wolf", "Bear", "Brown bear", "Polar bear",
+      "Panda", "Raccoon", "Lion", "Tiger", "Leopard", "Cheetah", "Elephant", "Giraffe", "Zebra",
+      "Rhinoceros", "Hippopotamus", "Camel", "Kangaroo", "Koala", "Monkey", "Gorilla", "Bat (Animal)",
+      "Owl", "Eagle", "Parrot", "Penguin", "Swan", "Flamingo", "Rock dove", "Sparrow", "Hummingbird",
+      "Peafowl", "Ostrich", "Frog", "Turtle", "Tortoise", "Snake", "Lizard", "Crocodile", "Fish",
+      "Goldfish", "Shark", "Dolphin", "Whale", "Jellyfish", "Starfish", "Crab", "Lobster", "Octopus",
+      "Butterfly", "Bee", "Ladybug", "Spider", "Snail", "Dragonfly", "Ant", "Caterpillar", "Hedgehog",
+      "Otter", "Seal", "Sea lion", "Alpaca", "Donkey", "Bull", "Puppy", "Kitten"
+    ],
+    group "food" [
+      "Apple", "Banana", "Lemon (plant)", "Strawberry", "Grape", "Watermelon", "Pineapple", "Peach",
+      "Pear", "Cherry", "Mango", "Tomato", "Carrot", "Broccoli", "Potato", "Cucumber", "Bell pepper",
+      "Pumpkin", "Mushroom", "Corn", "Lettuce", "Bread", "Pizza", "Hamburger", "Sandwich", "Hot dog",
+      "Sushi", "Pasta", "Salad", "Soup", "Cake", "Cupcake", "Cookie", "Doughnut", "Ice cream",
+      "Pancake", "Waffle", "Croissant", "Muffin", "Egg", "Cheese", "French fries", "Tea", "Wine",
+      "Beer", "Cocktail", "Juice", "Milk"
+    ],
+    group "household" [
+      "Chair", "Table", "Couch", "Bed", "Lamp", "Desk", "Bookcase", "Shelf", "Cabinetry", "Door",
+      "Window", "Stairs", "Fireplace", "Mirror", "Clock", "Vase", "Flowerpot", "Houseplant", "Pillow",
+      "Blanket", "Curtain", "Television", "Candle", "Cup", "Mug", "Coffee cup", "Plate", "Bowl",
+      "Fork", "Knife", "Spoon", "Bottle", "Wine glass", "Teapot", "Kettle", "Frying pan",
+      "Refrigerator", "Oven", "Microwave oven", "Toaster", "Sink", "Bathtub", "Toilet", "Towel",
+      "Toothbrush", "Washing machine", "Hammer", "Screwdriver", "Wrench", "Ladder", "Teddy bear",
+      "Doll", "Toy"
+    ],
+    group "object" [
+      "Laptop", "Computer keyboard", "Computer mouse", "Mobile phone", "Camera", "Headphones",
+      "Microphone", "Loudspeaker", "Remote control", "Book", "Pen", "Pencil", "Scissors", "Backpack",
+      "Handbag", "Suitcase", "Umbrella", "Wallet", "Watch", "Glasses", "Sunglasses", "Balloon", "Kite",
+      "Guitar", "Piano", "Violin", "Drum", "Trumpet", "Saxophone", "Football", "Basketball (Ball)",
+      "Tennis ball", "Tennis racket", "Baseball bat", "Golf ball", "Skateboard", "Surfboard",
+      "Snowboard", "Ski"
+    ],
+    group "clothing" [
+      "Hat", "Cowboy hat", "Helmet", "Shoe", "Boot", "Sneakers", "High heels", "Sock", "Glove",
+      "Scarf", "Tie", "Dress", "Jeans", "Shirt", "Jacket", "Suit", "Coat", "Swimwear", "Necklace",
+      "Ring", "Earring"
+    ],
+    group "vehicle" [
+      "Bicycle", "Motorcycle", "Car", "Truck", "Bus", "Train", "Airplane", "Helicopter", "Boat",
+      "Sailboat", "Canoe", "Ship", "Tractor", "Taxi", "Ambulance", "Fire apparatus", "Van", "Scooter"
+    ],
+    group "place" [
+      "Bench", "Fountain", "Lighthouse", "Bridge (structure)", "Tower", "Castle", "House",
+      "Skyscraper", "Barn", "Tent", "Street light", "Traffic light", "Stop sign", "Fire hydrant",
+      "Mailbox", "Kitchen", "Bedroom", "Living room", "Bathroom", "Office", "Restaurant", "Street",
+      "City", "Village", "Farm", "Garden", "Park"
+    ],
+    group "nature" [
+      "Flower", "Rose", "Sunflower", "Tulip", "Tree", "Palm tree", "Christmas tree", "Cactus", "Leaf",
+      "Grass", "Mountain", "Beach", "Waterfall", "Lake", "River", "Forest", "Desert", "Snow", "Sky",
+      "Cloud", "Sunset", "Rainbow", "Ocean", "Field"
+    ],
+    group "action" [
+      "Running", "Walking", "Jumping", "Dance", "Swimming", "Cycling", "Skateboarding", "Surfing",
+      "Skiing", "Climbing", "Rock climbing", "Fishing", "Cooking", "Eating", "Drinking", "Reading",
+      "Writing", "Singing", "Sleep", "Sitting", "Standing", "Smile", "Laugh", "Hug", "Kiss", "Play",
+      "Yoga", "Boxing", "Wrestling", "Equestrianism", "Driving", "Shopping", "Gardening", "Painting",
+      "Photography", "Hiking", "Camping", "Kayaking", "Sailing", "Rowing", "Snowboarding",
+      "Ice skating", "Juggling", "Wedding", "Party", "Concert", "Parade", "Picnic"
+    ],
+    group "people" ["Baby", "Child", "Man", "Woman", "Girl", "Boy", "Human face", "Hand", "Crowd", "Team"]
+  ]

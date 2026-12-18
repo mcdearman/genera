@@ -1,0 +1,11 @@
+{
+  "name": "smoke-cpu",
+  "data": "data/trial",
+  "device": "cpu",
+  "model": { "image_size": 32, "patch": 4, "dim": 64, "depth": 2, "heads": 2 },
+  "flow": { "steps": 10, "guidance": 2.0 },
+  "train": {
+    "batch": 16, "steps": 40, "lr": 0.0003, "warmup": 10, "ema": 0.99,
+    "log_every": 10, "sample_every": 40, "checkpoint_every": 20, "sample_count": 8, "sample_columns": 4
+  }
+}

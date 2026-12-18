@@ -1,0 +1,47 @@
+-- Images: writing generated images as PNG files.
+--
+-- A grid of images is laid out in torch, read back as bytes, written as raw
+-- RGB, and handed to ImageMagick's `convert` for the PNG encoding. Reading
+-- photos for the dataset is `Collect`'s, also through ImageMagick. Both become
+-- MeadowTorch calls if it gains image I/O (requested upstream).
+
+use Std.Exn (raise)
+use Std.Collections.Vector as V
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Nn as Nn
+use Genera.Safetensors as St
+
+-- Images (rows * cols, 3, s, s) in [-1, 1] as one (rows * s, cols * s, 3)
+-- picture of bytes, row-major: what a raw RGB file holds.
+fun gridBytes (rows : Int) (cols : Int) (images : Tensor) =
+  T.scope (\() ->
+    let s = T.size images 2 in
+    let pixels =
+      images
+      |> T.to Device.Cpu
+      |> T.addScalar 1.0
+      |> T.mulScalar 0.5
+      |> Nn.clamp01
+      |> T.mulScalar 255.0
+      |> T.addScalar 0.5
+      |> T.reshape [rows, cols, 3, s, s]
+      |> Nn.permute [0, 3, 1, 4, 2]
+      |> T.reshape [rows * s * cols * s * 3]
+      |> T.cast Dtype.Int64
+    in St.bytesOf (T.toInts pixels))
+
+-- Write images (n, 3, s, s) in [-1, 1] to `path` as a PNG grid `cols` wide.
+-- `n` must be a multiple of `cols`.
+fun savePng (path : String) (cols : Int) (images : Tensor) =
+  let n = T.size images 0 in
+  let s = T.size images 2 in
+  let rows = n / cols in
+  if rows * cols != n then raise "savePng: ${n} images do not fill rows of ${cols}"
+  else
+    let raw = "${path}.rgb" in
+    let _ = St.ok (writeBytes (raw, gridBytes rows cols images)) in
+    let _ =
+      St.shell
+        "convert -size ${cols * s}x${rows * s} -depth 8 rgb:${St.quote raw} ${St.quote path} && rm -f ${St.quote raw}"
+    in path

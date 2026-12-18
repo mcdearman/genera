@@ -1,0 +1,21 @@
+{
+  "name": "dit-b-128",
+  "data": "data/openimages-128",
+  "device": "cuda",
+  "data_device": "cpu",
+  "model": { "image_size": 128, "patch": 8, "dim": 768, "depth": 12, "heads": 12 },
+  "flow": { "time_mean": -0.8, "time_std": 0.8, "noise_scale": 1.0, "label_drop": 0.1, "steps": 50, "guidance": 3.0 },
+  "train": {
+    "batch": 256,
+    "steps": 200000,
+    "lr": 0.0001,
+    "warmup": 5000,
+    "grad_clip": 1.0,
+    "ema": 0.9999,
+    "log_every": 100,
+    "sample_every": 5000,
+    "checkpoint_every": 10000,
+    "sample_count": 32,
+    "sample_columns": 8
+  }
+}

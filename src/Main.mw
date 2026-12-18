@@ -1,0 +1,47 @@
+-- Genera: generating images, and later 3D models and scenes, in Meadow.
+--
+--   meadow run . -- collect configs/collect-openimages.json   build the photo dataset
+--   meadow run . -- train configs/dit-s-64.json               train, or resume
+--   meadow run . -- sample <run dir> <count> [class...]       images from a trained run
+--   meadow run . -- classes <dataset dir>                     the classes a dataset has
+
+mod Fields
+mod Nn
+mod Dit
+mod Flow
+mod Safetensors
+mod Images
+mod Categories
+mod Collect
+mod Data
+mod Train
+
+use Std.Exn (toResult)
+use Std.Collections.Vector as V
+use Std.String as S
+use Genera.Collect as Collect
+use Genera.Train as Train
+use Genera.Data as Data
+
+def usage =
+  "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir>"
+
+fun command (args : [String]) =
+  match V.getOr "" args 0 with
+  | "collect" -> Collect.collect (V.getOr "" args 1)
+  | "train" -> Train.train (V.getOr "" args 1)
+  | "sample" ->
+      Train.sample
+        (V.getOr "" args 1)
+        (match S.toInt (V.getOr "" args 2) with | Just n -> n | None -> 16)
+        (V.drop args 3)
+  | "classes" ->
+      V.forEach
+        (\c -> println "${c.index}\t${c.name}\t${c.caption}")
+        (Data.describe (V.getOr "" args 1)).classes
+  | _ -> println usage
+
+fun main () =
+  match toResult (\() -> command (argv ())) with
+  | Ok _ -> ()
+  | Err why -> let _ = println "failed: ${why}" in exit 1

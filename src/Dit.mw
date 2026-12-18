@@ -1,0 +1,320 @@
+-- Dit: a diffusion transformer that works on pixels.
+--
+-- The design follows what current image generators share, scaled to what one
+-- GPU trains from scratch:
+--
+-- - **Pixels, in large patches.** No autoencoder: the image is cut into
+--   p x p patches and each patch is one token, as in "Back to Basics: Let
+--   Denoising Generative Models Denoise" (JiT, Li & He 2025), which shows a
+--   plain transformer on pixel patches generates well when it predicts the
+--   clean image (see `Flow`). A latent autoencoder comes later, for higher
+--   resolutions and for 3D, when MeadowTorch has convolutions.
+-- - **adaLN-Zero conditioning** (DiT, Peebles & Xie 2023): the timestep and the
+--   class set a scale, shift and gate around every attention and MLP, and the
+--   gates start at zero, so each block starts as the identity.
+-- - **2D rotary positions** on the queries and keys (as in FLUX and JiT):
+--   half of each head turns with the patch's row, half with its column.
+-- - **QK-norm**: queries and keys are RMS-normalized per head before attention,
+--   which keeps attention logits from growing as training goes on (SD3, FLUX).
+-- - **SwiGLU MLPs** (as in LLaMA and JiT).
+--
+-- The class is a stand-in for text: index `classes` is the null class, used
+-- for classifier-free guidance. A text encoder replaces the class table in a
+-- later stage (see ROADMAP.md), with the same conditioning path.
+
+use Std.Exn (raise)
+use Std.Collections.Vector as V
+use Std.Num.Float as F
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Nn as Nn
+use Genera.Fields as J
+
+-- The shape of a model, as a config's `model` object gives it.
+fun configOf json =
+  let dim = J.int (J.field "dim" json) in
+  let heads = J.int (J.field "heads" json) in
+  let config =
+    {
+      imageSize = J.int (J.field "image_size" json),
+      patch = J.int (J.field "patch" json),
+      channels = 3,
+      dim,
+      depth = J.int (J.field "depth" json),
+      heads,
+      -- SwiGLU's hidden size: 8/3 of `dim` keeps its parameters those of a
+      -- 4x GELU MLP, rounded to a multiple of 64.
+      hidden = J.intOr (((8 * dim / 3) + 63) / 64 * 64) "hidden" json,
+      -- 0 means "as many as the dataset has", filled in by `Train`.
+      classes = J.intOr 0 "classes" json,
+      frequencies = 256,
+      ropeBase = J.floatOr 10000.0 "rope_base" json
+    }
+  in
+  if dim % heads != 0 then raise "model: dim ${dim} is not a multiple of heads ${heads}"
+  else if (dim / heads) % 4 != 0 then raise "model: a head's size must be a multiple of 4 for 2D rotary positions"
+  else if config.imageSize % config.patch != 0 then raise "model: patch ${config.patch} does not divide image size ${config.imageSize}"
+  else config
+
+-- What the model computes with but does not learn: the rotary angles and the
+-- weights of the unscaled layer norms.
+fun constantsFor config (device : Device) =
+  let grid = config.imageSize / config.patch in
+  let tokens = grid * grid in
+  let headSize = config.dim / config.heads in
+  let axis = headSize / 2 in
+  let count = axis / 2 in
+  -- Frequency i of an axis turns by position / base^(2i / axis).
+  let inverse =
+    T.fromFloats [1, count] (V.map (\i -> F.pow config.ropeBase (0.0 - 2.0 * toFloat i / toFloat axis)) (V.range 0 count))
+  in
+  let positions = \(of : Int -> Int) -> T.fromFloats [tokens, 1] (V.map (\n -> toFloat (of n)) (V.range 0 tokens)) in
+  let anglesY = T.mul (positions (\n -> n / grid)) inverse in
+  let anglesX = T.mul (positions (\n -> n % grid)) inverse in
+  let both = \a -> T.cat 1 [a, a] in
+  let angles = T.cat 1 [both anglesY, both anglesX] in
+  {
+    cos = Nn.constant device (T.cos angles),
+    sin = Nn.constant device (T.sin angles),
+    normW = Nn.constant device (T.ones [config.dim]),
+    normB = Nn.constant device (T.zeros [config.dim])
+  }
+
+-- A freshly initialized model on `device`.
+fun create config (device : Device) =
+  let d = config.dim in
+  let patchSize = config.patch * config.patch * config.channels in
+  let headSize = d / config.heads in
+  let block =
+    \_ ->
+      {
+        -- Shift, scale and gate for attention, then for the MLP.
+        modW = Nn.zerosParam device [6 * d, d],
+        modB = Nn.zerosParam device [6 * d],
+        qkvW = Nn.linearParam device (3 * d) d,
+        qkvB = Nn.zerosParam device [3 * d],
+        qNorm = Nn.onesParam device [headSize],
+        kNorm = Nn.onesParam device [headSize],
+        attnOutW = Nn.linearParam device d d,
+        attnOutB = Nn.zerosParam device [d],
+        gateW = Nn.linearParam device config.hidden d,
+        upW = Nn.linearParam device config.hidden d,
+        downW = Nn.linearParam device d config.hidden,
+        downB = Nn.zerosParam device [d]
+      }
+  in {
+       config,
+       device,
+       constants = constantsFor config device,
+       patchW = Nn.linearParam device d patchSize,
+       patchB = Nn.zerosParam device [d],
+       timeInW = Nn.normalParam device 0.02 [d, config.frequencies],
+       timeInB = Nn.zerosParam device [d],
+       timeOutW = Nn.normalParam device 0.02 [d, d],
+       timeOutB = Nn.zerosParam device [d],
+       -- One row per class, and the last for "no class".
+       classTable = Nn.normalParam device 0.02 [config.classes + 1, d],
+       blocks = V.map block (V.range 0 config.depth),
+       finalModW = Nn.zerosParam device [2 * d, d],
+       finalModB = Nn.zerosParam device [2 * d],
+       outW = Nn.zerosParam device [patchSize, d],
+       outB = Nn.zerosParam device [patchSize]
+     }
+
+-- Every parameter, by the name it is saved under.
+fun parameters model =
+  let inBlock =
+    \(i, b) ->
+      V.map (\(name, t) -> ("blocks.${i}.${name}", t)) [
+        ("mod.weight", b.modW),
+        ("mod.bias", b.modB),
+        ("attn.qkv.weight", b.qkvW),
+        ("attn.qkv.bias", b.qkvB),
+        ("attn.q_norm.weight", b.qNorm),
+        ("attn.k_norm.weight", b.kNorm),
+        ("attn.out.weight", b.attnOutW),
+        ("attn.out.bias", b.attnOutB),
+        ("mlp.gate.weight", b.gateW),
+        ("mlp.up.weight", b.upW),
+        ("mlp.down.weight", b.downW),
+        ("mlp.down.bias", b.downB)
+      ]
+  in V.concat [
+       [
+         ("patch.weight", model.patchW),
+         ("patch.bias", model.patchB),
+         ("time.in.weight", model.timeInW),
+         ("time.in.bias", model.timeInB),
+         ("time.out.weight", model.timeOutW),
+         ("time.out.bias", model.timeOutB),
+         ("class.table", model.classTable)
+       ],
+       V.concatMap inBlock (V.zip (V.range 0 (V.length model.blocks)) model.blocks),
+       [
+         ("final.mod.weight", model.finalModW),
+         ("final.mod.bias", model.finalModB),
+         ("final.out.weight", model.outW),
+         ("final.out.bias", model.outB)
+       ]
+     ]
+
+-- A model of the same shape whose parameters are `lookup name`, each a tensor
+-- that outlives the caller's scope: how a checkpoint is loaded, and how an EMA
+-- copy is made.
+fun rebuild model lookup =
+  let at = \name -> lookup name in
+  let block =
+    \i ->
+      let b = \name -> at "blocks.${i}.${name}" in
+      {
+        modW = b "mod.weight",
+        modB = b "mod.bias",
+        qkvW = b "attn.qkv.weight",
+        qkvB = b "attn.qkv.bias",
+        qNorm = b "attn.q_norm.weight",
+        kNorm = b "attn.k_norm.weight",
+        attnOutW = b "attn.out.weight",
+        attnOutB = b "attn.out.bias",
+        gateW = b "mlp.gate.weight",
+        upW = b "mlp.up.weight",
+        downW = b "mlp.down.weight",
+        downB = b "mlp.down.bias"
+      }
+  in {
+       model | patchW = at "patch.weight",
+       patchB = at "patch.bias",
+       timeInW = at "time.in.weight",
+       timeInB = at "time.in.bias",
+       timeOutW = at "time.out.weight",
+       timeOutB = at "time.out.bias",
+       classTable = at "class.table",
+       blocks = V.map block (V.range 0 (V.length model.blocks)),
+       finalModW = at "final.mod.weight",
+       finalModB = at "final.mod.bias",
+       outW = at "final.out.weight",
+       outB = at "final.out.bias"
+     }
+
+-- A copy of the model with tensors of its own that record no gradient: the
+-- exponential moving average starts as one.
+fun copy model =
+  let named = parameters model in
+  let copies =
+    V.map (\(name, t) -> (name, T.scope (\() -> T.keep (T.clone (T.detach t))))) named
+  in rebuild model (\name ->
+       match V.find (\(n, _) -> n == name) copies with
+       | Just (_, t) -> t
+       | None -> raise "dit: no parameter named ${name}")
+
+fun parameterCount model = V.foldl (\n (_, t) -> n + T.numel t) 0 (parameters model)
+
+-- --- the forward pass --------------------------------------------------------
+
+-- Sinusoidal features of times in [0, 1], (batch) -> (batch, frequencies), on
+-- the scale DiT uses (times 1000).
+fun timeFeatures model (t : Tensor) =
+  let half = model.config.frequencies / 2 in
+  let inverse =
+    T.to model.device
+      (T.fromFloats [1, half] (V.map (\i -> F.exp (0.0 - 9.210340371976184 * toFloat i / toFloat half)) (V.range 0 half)))
+  in
+  let angles = T.mul (T.unsqueeze 1 (T.mulScalar 1000.0 t)) inverse in
+  T.cat 1 [T.cos angles, T.sin angles]
+
+-- The conditioning vector of each image: its time and its class.
+fun conditioning model (t : Tensor) (labels : Tensor) =
+  let time =
+    timeFeatures model t
+    |> T.linear model.timeInW (Just model.timeInB)
+    |> Nn.silu
+    |> T.linear model.timeOutW (Just model.timeOutB)
+  in T.add time (T.embedding model.classTable labels)
+
+-- Turn each head's first half by its row and its second half by its column;
+-- `t` is (batch, heads, tokens, headSize).
+fun rotate model (t : Tensor) =
+  let size = T.size t 3 in
+  let axis = size / 2 in
+  let quarter = axis / 2 in
+  let half = \(seg : Tensor) -> T.cat 3 [T.neg (T.narrow 3 quarter quarter seg), T.narrow 3 0 quarter seg] in
+  let turned = T.cat 3 [half (T.narrow 3 0 axis t), half (T.narrow 3 axis axis t)] in
+  T.add (T.mul t model.constants.cos) (T.mul turned model.constants.sin)
+
+fun layerNorm model (x : Tensor) = T.layerNorm model.constants.normW model.constants.normB x
+
+fun attention model b (x : Tensor) =
+  let batch = T.size x 0 in
+  let tokens = T.size x 1 in
+  let heads = model.config.heads in
+  let size = model.config.dim / heads in
+  let qkv = T.reshape [batch, tokens, 3, heads, size] (T.linear b.qkvW (Just b.qkvB) x) in
+  let part = \i -> T.transpose 1 2 (T.squeeze 2 (T.narrow 2 i 1 qkv)) in
+  let q = rotate model (Nn.rmsNorm b.qNorm (part 0)) in
+  let k = rotate model (Nn.rmsNorm b.kNorm (part 1)) in
+  let out = T.attention False q k (part 2) in
+  T.linear b.attnOutW (Just b.attnOutB) (T.reshape [batch, tokens, model.config.dim] (T.transpose 1 2 out))
+
+fun mlp b (x : Tensor) =
+  T.linear b.downW (Just b.downB) (T.mul (Nn.silu (T.linear b.gateW None x)) (T.linear b.upW None x))
+
+fun block model (c : Tensor) b (x : Tensor) =
+  let m = T.linear b.modW (Just b.modB) c in
+  let at = \i -> Nn.chunk 6 i m in
+  let x1 = T.add x (T.mul (T.unsqueeze 1 (at 2)) (attention model b (Nn.modulate (at 0) (at 1) (layerNorm model x)))) in
+  T.add x1 (T.mul (T.unsqueeze 1 (at 5)) (mlp b (Nn.modulate (at 3) (at 4) (layerNorm model x1))))
+
+-- The model's estimate of the clean images, (batch, 3, size, size), from noisy
+-- images `z` at times `t` (batch), for classes `labels` (an `Int64` batch).
+fun forward model (z : Tensor) (t : Tensor) (labels : Tensor) =
+  let config = model.config in
+  let c = Nn.silu (conditioning model t labels) in
+  let x0 = T.linear model.patchW (Just model.patchB) (Nn.patchify config.patch z) in
+  let x = V.foldl (\h b -> block model c b h) x0 model.blocks in
+  let m = T.linear model.finalModW (Just model.finalModB) c in
+  let out = T.linear model.outW (Just model.outB) (Nn.modulate (Nn.chunk 2 0 m) (Nn.chunk 2 1 m) (layerNorm model x)) in
+  Nn.unpatchify config.patch config.channels config.imageSize out
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+fun tinyConfig () =
+  J.parse "{\"image_size\": 16, \"patch\": 4, \"dim\": 32, \"depth\": 2, \"heads\": 2, \"classes\": 5}"
+
+@test fun aFreshModelAnswersItsInputShape () =
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let model = create (configOf (tinyConfig ())) Device.Cpu in
+          let out = forward model (T.randn [3, 3, 16, 16]) (T.rand [3]) (T.fromInts [3] [0, 4, 5]) in
+          -- The output layer starts at zero, so a fresh model predicts zeros.
+          (T.shape out, T.item (T.sum (T.abs out)), V.length (parameters model) == 7 + 12 * 2 + 4))))
+  in assertEq got (Ok ([3, 3, 16, 16], 0.0, True)) "an image per input, zero at first, every parameter named"
+
+@test fun rotationKeepsLengths () =
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let model = create (configOf (tinyConfig ())) Device.Cpu in
+          let q = T.randn [1, 2, 16, 16] in
+          let norms = \t -> T.sumDim 3 (T.mul t t) in
+          T.allclose 0.001 (norms (rotate model q)) (norms q))))
+  in assertEq got (Ok True) "a rotation changes no vector's length"
+
+@test fun gradientsReachEveryParameter () =
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let model = create (configOf (tinyConfig ())) Device.Cpu in
+          -- With zero gates only the output layer would learn at first; give
+          -- every gate and the output a value so every path carries gradient.
+          let _ = V.forEach (\(name, p) -> if T.item (T.sum (T.abs p)) == 0.0 and T.ndim p == 2 then T.addInPlace 0.01 (T.randn (T.shape p)) p else ()) (parameters model) in
+          let out = forward model (T.randn [2, 3, 16, 16]) (T.rand [2]) (T.fromInts [2] [1, 2]) in
+          let _ = T.backward (T.mean (T.mul out out)) in
+          V.filter (\(name, p) -> match T.grad p with | Just _ -> False | None -> True) (parameters model)
+          |> V.map fst)))
+  in assertEq got (Ok []) "no parameter is left without a gradient"

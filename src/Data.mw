@@ -1,0 +1,72 @@
+-- Data: the dataset `Collect` writes, loaded for training.
+--
+-- Every shard is read, turned into float images in [-1, 1] at the training
+-- resolution (averaged down from the collected one), and kept whole on
+-- `device`: 100k images at 64 px are 4.9 GB as float32, which a training GPU
+-- holds beside the model. Batches are drawn at random with replacement, and
+-- half of them mirrored left to right.
+
+use Std.Exn (raise)
+use Std.Collections.Vector as V
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Nn as Nn
+use Genera.Fields as J
+
+-- The dataset's description: its classes and shards.
+fun describe (dir : String) =
+  let json = J.load "${dir}/dataset.json" in
+  {
+    dir,
+    imageSize = J.int (J.field "image_size" json),
+    count = J.int (J.field "count" json),
+    classes = V.map (\c -> { index = J.int (J.field "index" c), name = J.text (J.field "name" c), caption = J.text (J.field "caption" c) }) (J.items (J.field "classes" json)),
+    shards = V.map (\s -> J.text (J.field "file" s)) (J.items (J.field "shards" json))
+  }
+
+-- Every image of the dataset in `dir`, at `resolution` pixels, on `device`.
+fun load (dir : String) (resolution : Int) (device : Device) =
+  let info = describe dir in
+  let _ = if V.isEmpty info.shards then raise "data: ${dir} has no shards yet (run collect)" else () in
+  let shard =
+    \(name : String) ->
+      T.scope (\() ->
+        let w = T.openWeights "${dir}/${name}" in
+        let images =
+          T.weight w "images"
+          |> T.cast Dtype.Float32
+          |> Nn.permute [0, 3, 1, 2]
+          |> Nn.shrink info.imageSize resolution
+          |> T.mulScalar (1.0 / 127.5)
+          |> T.addScalar (0.0 - 1.0)
+          |> T.to device
+        in
+        let labels = T.to device (T.weight w "labels") in
+        let _ = T.closeWeights w in
+        (T.keep images, T.keep labels))
+  in
+  T.scope (\() ->
+    let parts = V.map shard info.shards in
+    let images = T.keep (T.cat 0 (V.map fst parts)) in
+    let labels = T.keep (T.cat 0 (V.map snd parts)) in
+    {
+      info,
+      images,
+      labels,
+      count = T.size images 0,
+      resolution,
+      -- Column indices in reverse, for mirroring.
+      reversed = T.keep (T.to device (T.fromInts [resolution] (V.reverse (V.range 0 resolution))))
+    })
+
+-- A random batch of `size` images and their labels, on `device`.
+fun batch ds (size : Int) (flip : Bool) (device : Device) =
+  let dataDevice = T.device ds.images in
+  let index = Nn.randIntsOn dataDevice size ds.count in
+  let images = T.to device (T.indexSelect 0 index ds.images) in
+  let labels = T.to device (T.indexSelect 0 index ds.labels) in
+  if not flip then (images, labels)
+  else
+    let mirrored = T.indexSelect 3 (T.to device ds.reversed) images in
+    let m = T.reshape [size, 1, 1, 1] (Nn.bernoulliOn device size 0.5) in
+    (T.add (T.mul m mirrored) (T.mul (T.addScalar 1.0 (T.neg m)) images), labels)

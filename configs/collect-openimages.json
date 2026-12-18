@@ -1,0 +1,11 @@
+{
+  "collect": {
+    "out": "data/openimages-128",
+    "split": "train",
+    "image_size": 128,
+    "per_class": 400,
+    "shard_size": 1024,
+    "parallel": 64,
+    "converters": 16
+  }
+}

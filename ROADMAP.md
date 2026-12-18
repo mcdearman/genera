@@ -1,0 +1,71 @@
+# Roadmap
+
+The goal is a model that generates realistic images, 3D models and renderable
+scenes, and changes them based on what the user asks for. Each stage below
+keeps the previous one's machinery: one flow-matching transformer, with more
+kinds of tokens going into it.
+
+## 1. Images from classes (now)
+
+A pixel-space diffusion transformer, class-conditional, trained on up to about
+148k Open Images photos across 369 categories (see README).
+
+- [x] Dataset collector, model, objective, sampler, training loop, checkpoints
+- [x] CPU smoke test: loss falls, samples, resume
+- [ ] First GPU run: `dit-s-64` on Jarvis Labs
+- [ ] Measure: FID against held-out Open Images photos per resolution
+- [ ] `dit-b-128` once MeadowTorch has bf16 autocast and TF32
+
+## 2. Images from text
+
+Replace the class table with a text encoder, using the same conditioning path.
+
+- Captions: Open Images' Localized Narratives (CC BY 4.0) describe about
+  500k of its training photos in full sentences. Shorter captions can come from
+  the labels already in each shard (`all_labels`).
+- Encoder: a pretrained one loaded from safetensors, the way Cogito runs
+  Pythia from Meadow (a tokenizer and forward pass written in Meadow). Its
+  pooled embedding goes into adaLN, and its tokens join the image tokens in
+  joint attention (MMDiT, as in SD3 and FLUX).
+- Data: grow past 148k photos. The collector's `per_class` and category list
+  scale it, and Open Images has 1.7M more boxed photos.
+
+## 3. Latent space and higher resolution
+
+Pixels at 64 to 128 px are the right start. Beyond 256 px a learned latent
+space is far cheaper.
+
+- An autoencoder with a 16-channel latent at 8x downsampling (FLUX, SD3),
+  trained with reconstruction, perceptual and adversarial losses. This needs
+  `conv2d`, `groupNorm` and `interpolate` from MeadowTorch (requested).
+- Train the transformer on latents at 256, then 512 px, with
+  resolution-dependent time shift.
+
+## 4. Editing images from instructions
+
+In-context editing (FLUX Kontext, Qwen-Image-Edit): the source image's
+tokens go into the same sequence as the image being generated, distinguished
+by a position offset, with the instruction as text.
+
+- Training pairs: inpainting and outpainting from masks (free), and
+  instruction pairs generated from the model's own samples by prompt changes
+  (InstructPix2Pix-style), filtered by a similarity check.
+- The same mechanism takes a render as the source, which is the bridge to
+  stage 5.
+
+## 5. 3D models and scenes
+
+Two routes, in this order:
+
+- **Multi-view generation then reconstruction**: generate consistent views of
+  an object, conditioned on camera poses given as Plücker-ray tokens. Then
+  reconstruct 3D Gaussians or a mesh from the views with a feed-forward
+  reconstruction model (LRM, as in Instant3D and Hunyuan3D). Training data is
+  renders of CC-licensed 3D assets (Objaverse), made with a renderer driven from
+  Meadow.
+- **Native 3D latents**: a 3D autoencoder over sparse voxel or point latents
+  (TRELLIS, Hunyuan3D-2) with the same flow transformer generating in that
+  space, decoded to meshes or Gaussians for rendering.
+
+Scenes come from composing objects in a layout the model generates, then
+rendering them. Editing a scene is stage 4 applied to its renders and layout.

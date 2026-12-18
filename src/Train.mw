@@ -1,0 +1,239 @@
+-- Train: training a model on a collected dataset, from a JSON config.
+--
+--   meadow run . -- train configs/dit-s-64.json
+--
+-- A run lives in `runs/<name>/`: the config it was started with, one JSON
+-- line of metrics per `log_every` steps in `metrics.jsonl`, sample grids from
+-- the EMA weights in `samples/`, and `checkpoint.safetensors`, holding the
+-- weights (`model.*`) and their exponential moving average (`ema.*`), which
+-- is what samples are drawn from. Starting a run whose checkpoint exists
+-- resumes it from that step.
+--
+-- The recipe is the one diffusion transformers are trained with: AdamW at a
+-- constant rate after a linear warmup, gradient clipping, an EMA of the
+-- weights, horizontal flips, and a tenth of labels dropped for guidance.
+--
+-- Two parts are stopgaps until MeadowTorch has the calls (requested upstream):
+-- the warmup is applied by scaling each step's update rather than the
+-- optimizer's learning rate (exact for AdamW, whose update is linear in it),
+-- and a resumed run starts the optimizer's moments afresh.
+
+use Std.Exn (raise)
+use Std.Json as Json
+use Std.String as S
+use Std.Time as Time
+use Std.Collections.Vector as V
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Fields as J
+use Genera.Nn as Nn
+use Genera.Dit as Dit
+use Genera.Flow as Flow
+use Genera.Data as Data
+use Genera.Images as Images
+use Genera.Safetensors as St
+
+fun settingsOf json =
+  {
+    batch = J.intOr 256 "batch" json,
+    steps = J.intOr 100000 "steps" json,
+    lr = J.floatOr 0.0001 "lr" json,
+    warmup = J.intOr 1000 "warmup" json,
+    weightDecay = J.floatOr 0.0 "weight_decay" json,
+    gradClip = J.floatOr 1.0 "grad_clip" json,
+    ema = J.floatOr 0.9999 "ema" json,
+    seed = J.intOr 0 "seed" json,
+    flip = J.boolOr True "flip" json,
+    logEvery = J.intOr 50 "log_every" json,
+    sampleEvery = J.intOr 2500 "sample_every" json,
+    checkpointEvery = J.intOr 5000 "checkpoint_every" json,
+    sampleCount = J.intOr 32 "sample_count" json,
+    sampleColumns = J.intOr 8 "sample_columns" json
+  }
+
+-- The device a config names, or the best this machine has.
+fun deviceOf (name : String) =
+  match name with
+  | "cpu" -> Device.Cpu
+  | "cuda" -> Device.Cuda
+  | "mps" -> Device.Mps
+  | _ -> T.defaultDevice ()
+
+fun fmin (a : Float) (b : Float) = if a < b then a else b
+
+fun fmax (a : Float) (b : Float) = if a > b then a else b
+
+-- A model config's class count, from the dataset's where the config leaves it
+-- out; one that names a count must agree with the dataset.
+fun withClasses modelConfig (count : Int) =
+  if modelConfig.classes == 0 then { modelConfig | classes = count }
+  else if modelConfig.classes != count then
+    raise "the model has ${modelConfig.classes} classes and the dataset ${count}"
+  else modelConfig
+
+fun runDir (name : String) = "runs/${name}"
+
+fun checkpointPath (dir : String) = "${dir}/checkpoint.safetensors"
+
+-- --- checkpoints -------------------------------------------------------------
+
+fun saveCheckpoint (dir : String) (step : Int) model ema =
+  let named =
+    V.concat [
+      V.map (\(n, t) -> ("model.${n}", t)) (Dit.parameters model),
+      V.map (\(n, t) -> ("ema.${n}", t)) (Dit.parameters ema)
+    ]
+  in
+  T.noGrad (\() -> St.save (checkpointPath dir) [("step", show step), ("format", "genera-dit-1")] named)
+
+-- The step a checkpoint was taken at.
+fun checkpointStep (path : String) =
+  match V.find (\(k, _) -> k == "step") (St.metadataOf path) with
+  | Just (_, s) -> (match S.toInt s with | Just n -> n | None -> 0)
+  | None -> 0
+
+-- `model` with the weights saved under `prefix` in the checkpoint at `path`,
+-- on its device; trainable ones require gradients.
+fun loadWeights (path : String) (prefix : String) (trainable : Bool) model =
+  let w = T.openWeights path in
+  let loaded =
+    Dit.rebuild model (\name ->
+      T.scope (\() ->
+        let t = T.to model.device (T.weight w "${prefix}${name}") in
+        T.keep (if trainable then T.requireGrad t else t)))
+  in
+  let _ = T.closeWeights w in
+  loaded
+
+-- --- sampling ----------------------------------------------------------------
+
+-- Classes spread evenly over all of them, `count` long.
+fun spreadLabels (classes : Int) (count : Int) = V.map (\i -> (i * classes / count) % classes) (V.range 0 count)
+
+fun sampleGrid flow model (labels : [Int]) (columns : Int) (seed : Int) (path : String) =
+  T.scope (\() ->
+    let _ = T.manualSeed seed in
+    let images = Flow.sample flow model (T.to model.device (T.fromInts [V.length labels] labels)) in
+    Images.savePng path columns images)
+
+-- --- the loop ----------------------------------------------------------------
+
+fun log (dir : String) (fields : [(String, Json.Json)]) =
+  let line = Json.render (Json.jObject fields) in
+  let _ = println line in
+  St.ok (appendString ("${dir}/metrics.jsonl", "${line}\n"))
+
+fun padded (n : Int) = let s = S.fromInt n in "${S.repeat "0" (max 0 (7 - S.byteLength s))}${s}"
+
+fun train (configPath : String) =
+  let config = J.load configPath in
+  let name = J.text (J.field "name" config) in
+  let dir = runDir name in
+  let settings = settingsOf (J.field "train" config) in
+  let flow = Flow.settingsOf (if J.has "flow" config then J.field "flow" config else J.parse "{}") in
+  let _ = St.ok (createDirAll "${dir}/samples") in
+  let _ = St.ok (writeString ("${dir}/config.json", Json.renderIndented config)) in
+  T.run (\() ->
+    T.scope (\() ->
+      let device = deviceOf (J.textOr "auto" "device" config) in
+      let dataDevice = deviceOf (J.textOr (J.textOr "auto" "device" config) "data_device" config) in
+      let _ = T.manualSeed settings.seed in
+      let modelConfig = withClasses (Dit.configOf (J.field "model" config)) (V.length (Data.describe (J.text (J.field "data" config))).classes) in
+      let ds = Data.load (J.text (J.field "data" config)) modelConfig.imageSize dataDevice in
+      let fresh = Dit.create modelConfig device in
+      let resumed = exists (checkpointPath dir) in
+      let start = if resumed then checkpointStep (checkpointPath dir) else 0 in
+      let model = if resumed then loadWeights (checkpointPath dir) "model." True fresh else fresh in
+      let ema = if resumed then loadWeights (checkpointPath dir) "ema." False fresh else Dit.copy model in
+      let params = V.map snd (Dit.parameters model) in
+      let pairs = V.zip (V.map snd (Dit.parameters ema)) params in
+      let optimizer = T.adamw settings.lr settings.weightDecay params in
+      let _ =
+        println
+          "${name}: ${Dit.parameterCount model} parameters on ${device:?}, ${ds.count} images at ${modelConfig.imageSize}px, ${V.length ds.info.classes} classes${if resumed then ", resuming at step ${start}" else ""}"
+      in
+      let sampleLabels = spreadLabels modelConfig.classes settings.sampleCount in
+      let step =
+        \(state : { loss : Float, norm : Float, since : Int, began : Int }) (i : Int) ->
+          let s = if settings.warmup > 0 then fmin 1.0 (toFloat (i + 1) / toFloat settings.warmup) else 1.0 in
+          let (loss, norm) =
+            T.scope (\() ->
+              let (images, labels) = Data.batch ds settings.batch settings.flip device in
+              let l = Flow.loss flow model images labels in
+              let _ = T.zeroGrads optimizer in
+              let _ = T.backward l in
+              let norm = if settings.gradClip > 0.0 then Nn.clipGradNorm settings.gradClip params else 0.0 in
+              let before = if s < 1.0 then V.map (\p -> T.clone (T.detach p)) params else [] in
+              let _ = T.step optimizer in
+              -- p <- before + s (p - before): the update a learning rate s times as large makes.
+              let _ =
+                if s < 1.0 then
+                  let factor = T.to device (T.scalar s) in
+                  V.forEach (\(p, b) -> let _ = T.mulInPlace factor p in T.addInPlace (1.0 - s) b p) (V.zip params before)
+                else ()
+              in
+              let decay = fmin settings.ema (toFloat (i + 1) / toFloat (i + 10)) in
+              let _ = Nn.emaUpdate decay pairs in
+              (T.item l, norm))
+          in
+          let done = i + 1 in
+          let state1 = { loss = state.loss + loss, norm = state.norm + norm, since = state.since + 1, began = state.began } in
+          let state2 =
+            if done % settings.logEvery == 0 or done == settings.steps then
+              let now = Time.now () in
+              let seconds = toFloat (now - state.began) / 1000.0 in
+              let _ =
+                log dir [
+                  ("step", Json.jInt done),
+                  ("loss", Json.Json.Float (state1.loss / toFloat state1.since)),
+                  ("grad_norm", Json.Json.Float (state1.norm / toFloat state1.since)),
+                  ("lr", Json.Json.Float (settings.lr * s)),
+                  ("images_per_sec", Json.Json.Float (toFloat (state1.since * settings.batch) / fmax 0.001 seconds))
+                ]
+              in { loss = 0.0, norm = 0.0, since = 0, began = now }
+            else state1
+          in
+          let _ =
+            if done % settings.sampleEvery == 0 or done == settings.steps then
+              let path = sampleGrid flow ema sampleLabels settings.sampleColumns (settings.seed + 1) "${dir}/samples/step-${padded done}.png" in
+              println "samples: ${path}"
+            else ()
+          in
+          let _ =
+            if done % settings.checkpointEvery == 0 or done == settings.steps then
+              let (_, ns) = Time.timed (\() -> saveCheckpoint dir done model ema) in
+              println "checkpoint at step ${done} (${Time.formatNanos ns})"
+            else ()
+          in
+          state2
+      in
+      let _ = V.foldl step { loss = 0.0, norm = 0.0, since = 0, began = Time.now () } (V.range start settings.steps) in
+      let _ = T.freeOptimizer optimizer in
+      println "${name}: trained to step ${settings.steps}"))
+
+-- Draw `count` images from a run's EMA weights, of the named classes (by name
+-- or caption), or spread over every class if none is named.
+fun sample (dir : String) (count : Int) (names : [String]) =
+  let config = J.load "${dir}/config.json" in
+  let flow = Flow.settingsOf (if J.has "flow" config then J.field "flow" config else J.parse "{}") in
+  let info = Data.describe (J.text (J.field "data" config)) in
+  let modelConfig = withClasses (Dit.configOf (J.field "model" config)) (V.length info.classes) in
+  let wanted =
+    V.map
+      (\n ->
+        match V.find (\c -> c.name == n or c.caption == n) info.classes with
+        | Just c -> c.index
+        | None -> raise "no class named ${n}; `meadow run . -- classes ${info.dir}` lists them")
+      names
+  in
+  let labels =
+    if V.isEmpty wanted then spreadLabels modelConfig.classes count
+    else V.map (\i -> V.getOr 0 wanted (i % V.length wanted)) (V.range 0 count)
+  in
+  T.run (\() ->
+    T.scope (\() ->
+      let device = deviceOf (J.textOr "auto" "device" config) in
+      let ema = loadWeights (checkpointPath dir) "ema." False (Dit.create modelConfig device) in
+      let path = "${dir}/samples/sample-${Time.now ()}.png" in
+      let columns = if count % 8 == 0 then 8 else if count % 4 == 0 then 4 else 1 in
+      println (sampleGrid flow ema labels columns (Time.now ()) path)))

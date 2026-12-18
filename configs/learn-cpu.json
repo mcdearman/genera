@@ -1,0 +1,11 @@
+{
+  "name": "learn-cpu",
+  "data": "data/trial",
+  "device": "cpu",
+  "model": { "image_size": 32, "patch": 4, "dim": 128, "depth": 4, "heads": 4 },
+  "flow": { "steps": 25, "guidance": 2.0 },
+  "train": {
+    "batch": 32, "steps": 2000, "lr": 0.0003, "warmup": 100, "ema": 0.995,
+    "log_every": 100, "sample_every": 1000, "checkpoint_every": 1000, "sample_count": 16, "sample_columns": 8
+  }
+}

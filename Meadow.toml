@@ -1,0 +1,20 @@
+[package]
+name = "Genera"
+version = "0.1.0"
+
+# libtorch keeps its grad mode per OS thread, and MeadowTorch its scopes: one
+# scheduler worker keeps every green thread on one OS thread.
+[profile.debug]
+threads = 1
+
+[profile.release]
+threads = 1
+
+[profile.test]
+threads = 1
+
+[dependencies]
+# A checkout of https://github.com/meadow-lang/MeadowTorch beside this one: its
+# shim is built from the checkout (see the README), and the package is used
+# from it.
+Torch = { path = "../MeadowTorch" }

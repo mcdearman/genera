@@ -1,0 +1,137 @@
+-- Safetensors: writing `.safetensors` files, the format MeadowTorch reads
+-- with `T.openWeights` and Hugging Face publishes weights in: an 8-byte
+-- little-endian header length, a JSON header naming each tensor's dtype, shape
+-- and byte range, then the tensors' bytes.
+--
+-- This is a stopgap until MeadowTorch can save weights itself (requested
+-- upstream). Each tensor's bytes are written to a part file and the parts are
+-- joined with `cat`, so the whole file is never one Meadow byte array; a
+-- tensor's values still pass through a Meadow list, which is slow for large
+-- models but fine for checkpoints taken every few thousand steps.
+
+use Std.Exn (raise)
+use Std.Json as Json
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Ffi as Ffi
+use Std.Bytes (bytesSetU64LE, bytesGetU64LE)
+use Torch as T
+use Torch (Tensor, Device)
+
+-- A tensor to write: its name, its dtype as safetensors spells it ("F32",
+-- "I64", "U8"), its shape, and the file holding its bytes, row-major,
+-- little-endian.
+fun entry (name : String) (dtype : String) (shape : [Int]) (part : String) =
+  { name, dtype, shape, part }
+
+fun ok r = match r with | Ok x -> x | Err why -> raise why
+
+-- `xs` as the bytes of their low 8 bits.
+fun bytesOf (xs : [Int]) : #[UInt8] = V.toArray (V.map toUInt8 xs)
+
+-- The bytes of `count` values written by `fill` into a C buffer `width` bytes
+-- each.
+fun bufferBytes (width : Int) (count : Int) fill =
+  ok (Ffi.withBuffer (width * count + 8) (\p ->
+    match fill p with
+    | Err why -> Err why
+    | Ok _ -> Ffi.readUnsigned p 1 (width * count)))
+
+-- Write a float tensor's values to `part` as 32-bit floats.
+fun writeF32 (part : String) (t : Tensor) =
+  let xs = T.toFloats (T.to Device.Cpu t) in
+  ok (writeBytes (part, bytesOf (bufferBytes 4 (V.length xs) (\p -> Ffi.writeFloats p 4 xs))))
+
+-- Write integers to `part` as 64-bit integers.
+fun writeI64 (part : String) (xs : [Int]) =
+  ok (writeBytes (part, bytesOf (bufferBytes 8 (V.length xs) (\p -> Ffi.writeInts p 8 xs))))
+
+fun quote (path : String) = "'${S.join "'\\''" (S.split "'" path)}'"
+
+-- Run a shell command, raising with its error output if it fails.
+fun shell (script : String) =
+  match run "sh" ["-c", script] with
+  | Err why -> raise "sh: ${why}"
+  | Ok (0, out, _) -> out
+  | Ok (code, _, err) -> raise "sh exited ${code}: ${S.trim err}\n  in: ${script}"
+
+fun elementSize (dtype : String) =
+  match dtype with
+  | "F32" -> 4
+  | "I64" -> 8
+  | "F64" -> 8
+  | "U8" -> 1
+  | "BOOL" -> 1
+  | other -> raise "safetensors: no size known for dtype ${other}"
+
+-- Write `entries` to `path`, with string `metadata`, then remove the parts.
+fun write (path : String) (metadata : [(String, String)]) entries =
+  let sizes = V.map (\e -> elementSize e.dtype * V.foldl (\n d -> n * d) 1 e.shape) entries in
+  let ends = V.foldl (\acc s -> V.pushBack acc (s + V.getOr 0 acc (V.length acc - 1))) [] sizes in
+  let describe =
+    \(e, end, size) ->
+      (e.name, Json.jObject [
+        ("dtype", Json.jString e.dtype),
+        ("shape", Json.jArray (V.map Json.jInt e.shape)),
+        ("data_offsets", Json.jArray [Json.jInt (end - size), Json.jInt end])
+      ])
+  in
+  let fields = V.map describe (V.zipWith (\e (end, size) -> (e, end, size)) entries (V.zip ends sizes)) in
+  let meta = Json.jObject (V.map (\(k, v) -> (k, Json.jString v)) metadata) in
+  let text = Json.render (Json.jObject (V.pushFront fields ("__metadata__", meta))) in
+  -- Pad the header with spaces to a multiple of 8, as the format recommends.
+  let padded = S.concat text (S.repeat " " ((8 - S.byteLength text % 8) % 8)) in
+  let length = bytesSetU64LE (bytesOf (V.replicate 8 0)) 0 (S.byteLength padded) in
+  let head = "${path}.head" in
+  let _ = ok (writeBytes (head, bytesConcat length (S.toBytes padded))) in
+  let parts = S.join " " (V.map (\e -> quote e.part) entries) in
+  let _ = shell "cat ${quote head} ${parts} > ${quote "${path}.tmp"} && mv ${quote "${path}.tmp"} ${quote path} && rm -f ${quote head} ${parts}" in
+  ()
+
+-- Save named float tensors to `path`.
+fun save (path : String) (metadata : [(String, String)]) (named : [(String, Tensor)]) =
+  let entries =
+    V.map
+      (\(i, (name, t)) ->
+        let part = "${path}.part${i}" in
+        let _ = writeF32 part t in
+        entry name "F32" (T.shape t) part)
+      (V.zip (V.range 0 (V.length named)) named)
+  in write path metadata entries
+
+-- The string metadata of a safetensors file.
+fun metadataOf (path : String) =
+  let bytes = ok (readBytes path) in
+  let size = toInt (bytesGetU64LE bytes 0) in
+  let header = Json.parse (bytesToString (bytesSlice bytes 8 (8 + size))) in
+  match header with
+  | Err why -> raise "safetensors: ${path}: ${why}"
+  | Ok json ->
+      (match Json.get "__metadata__" json with
+       | Just (Json.Object fields) ->
+           V.concatMap (\(k, v) -> match Json.asString v with | Just s -> [(k, s)] | None -> []) fields
+       | _ -> [])
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+
+@test fun whatIsSavedIsReadBack () =
+  let dir = "target/test-safetensors" in
+  let _ = createDirAll dir in
+  let path = "${dir}/t.safetensors" in
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let _ = save path [("step", "12")] [("a", T.fromFloats [2, 2] [1.0, 2.5, 0.0 - 3.0, 4.0]), ("b", T.fromFloats [3] [0.5, 0.25, 0.125])] in
+          let w = T.openWeights path in
+          let answer = (T.weightNames w, T.shape (T.weight w "a"), T.toFloats (T.weight w "a"), T.toFloats (T.weight w "b")) in
+          let _ = T.closeWeights w in
+          (answer, metadataOf path))))
+  in assertEq
+       got
+       (Ok ((["a", "b"], [2, 2], [1.0, 2.5, 0.0 - 3.0, 4.0], [0.5, 0.25, 0.125]), [("step", "12")]))
+       "names, shapes, values and metadata"
+
+use Std.Exn (toResult)

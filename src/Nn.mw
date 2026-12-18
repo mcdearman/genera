@@ -1,0 +1,194 @@
+-- Nn: the pieces a diffusion transformer is built from that MeadowTorch does
+-- not have as one call, composed from the calls it does have.
+--
+-- Some of these are stopgaps for features requested upstream (see
+-- ROADMAP.md): `permute`, `silu`, `rmsNorm`, `clamp01`, `clipGradNorm` and the
+-- in-place EMA update each become one MeadowTorch call once it has them.
+
+use Std.Exn (raise)
+use Std.Collections.Vector as V
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Std.Num.Float as F
+
+-- --- shape -------------------------------------------------------------------
+
+-- The dimensions of `t` reordered so that dimension `i` of the answer is
+-- dimension `order[i]` of `t`, as PyTorch's `permute` does, by transposes.
+fun permute (order : [Int]) (t : Tensor) =
+  let n = V.length order in
+  let place =
+    \(x, at) i ->
+      -- `at[k]` is which dimension of `t` sits at position `k` of `x` now.
+      let want = V.getOr 0 order i in
+      let j = V.foldl (\found k -> if V.getOr 0 at k == want then k else found) i (V.range i n) in
+      if j == i then (x, at)
+      else (T.transpose i j x, V.set (V.set at i want) j (V.getOr 0 at i))
+  in fst (V.foldl place (t, V.range 0 n) (V.range 0 n))
+
+-- Images (batch, channels, height, width) as patch tokens
+-- (batch, (height / p) * (width / p), p * p * channels), each patch's pixels
+-- row by row with their channels innermost.
+fun patchify (p : Int) (x : Tensor) =
+  let b = T.size x 0 in
+  let c = T.size x 1 in
+  let gh = T.size x 2 / p in
+  let gw = T.size x 3 / p in
+  x
+  |> T.reshape [b, c, gh, p, gw, p]
+  |> permute [0, 2, 4, 3, 5, 1]
+  |> T.reshape [b, gh * gw, p * p * c]
+
+-- The inverse of `patchify`, for square images of `size` pixels a side.
+fun unpatchify (p : Int) (c : Int) (size : Int) (tokens : Tensor) =
+  let b = T.size tokens 0 in
+  let g = size / p in
+  tokens
+  |> T.reshape [b, g, g, p, p, c]
+  |> permute [0, 5, 1, 3, 2, 4]
+  |> T.reshape [b, c, size, size]
+
+-- Halve the height and width of images (batch, channels, h, w) by averaging
+-- each 2 x 2 block.
+fun downsample2 (x : Tensor) =
+  let b = T.size x 0 in
+  let c = T.size x 1 in
+  let h = T.size x 2 in
+  let w = T.size x 3 in
+  x |> T.reshape [b, c, h / 2, 2, w / 2, 2] |> T.meanDim 5 |> T.meanDim 3
+
+-- Shrink square images by averaging, from `from` to `to` pixels a side; `to`
+-- must divide `from` by a power of two.
+fun shrink (from : Int) (to : Int) (x : Tensor) =
+  if from == to then x
+  else if from < to or from % 2 != 0 then raise "cannot shrink ${from}px images to ${to}px"
+  else shrink (from / 2) to (downsample2 x)
+
+-- --- activations and norms ---------------------------------------------------
+
+fun silu (x : Tensor) = T.mul x (T.sigmoid x)
+
+-- Each vector along the last dimension divided by its root mean square, then
+-- scaled by `weight`.
+fun rmsNorm (weight : Tensor) (x : Tensor) =
+  let last = T.ndim x - 1 in
+  let meanSquare = T.unsqueeze last (T.meanDim last (T.mul x x)) in
+  T.mul (T.mul x (T.powScalar (0.0 - 0.5) (T.addScalar 0.000001 meanSquare))) weight
+
+-- Values clamped to [0, 1].
+fun clamp01 (x : Tensor) = T.sub (T.relu x) (T.relu (T.addScalar (0.0 - 1.0) x))
+
+-- `x` scaled by `1 + scale` and shifted by `shift`, where both are
+-- (batch, dim) and `x` is (batch, tokens, dim): adaLN's modulation.
+fun modulate (shift : Tensor) (scale : Tensor) (x : Tensor) =
+  T.add (T.mul x (T.addScalar 1.0 (T.unsqueeze 1 scale))) (T.unsqueeze 1 shift)
+
+-- The `i`th of `n` equal chunks of the last dimension of a (batch, n * dim)
+-- tensor.
+fun chunk (n : Int) (i : Int) (t : Tensor) =
+  let size = T.size t 1 / n in
+  T.narrow 1 (i * size) size t
+
+-- --- randomness on a device --------------------------------------------------
+
+fun randnOn (device : Device) (shape : [Int]) = T.to device (T.randn shape)
+
+fun randOn (device : Device) (shape : [Int]) = T.to device (T.rand shape)
+
+-- `count` integers drawn uniformly from 0 .. bound - 1, as an `Int64` tensor.
+fun randIntsOn (device : Device) (count : Int) (bound : Int) =
+  T.to device (T.cast Dtype.Int64 (T.mulScalar (toFloat bound) (T.rand [count])))
+
+-- A float tensor of `count` values, each 1 with probability `p` and else 0.
+fun bernoulliOn (device : Device) (count : Int) (p : Float) =
+  -- floor(p + 1 - u) is 1 exactly when u <= p, for u in [0, 1).
+  T.cast Dtype.Float32 (T.cast Dtype.Int64 (T.addScalar (p + 1.0) (T.neg (randOn device [count]))))
+
+-- --- parameters --------------------------------------------------------------
+
+-- A parameter of `shape` on `device`, drawn from a normal of deviation `std`,
+-- outliving the scope it is made in.
+fun normalParam (device : Device) (std : Float) (shape : [Int]) =
+  T.scope (\() -> T.keep (T.requireGrad (T.to device (T.mulScalar std (T.randn shape)))))
+
+-- A linear layer's weight (out, in), Xavier-normal.
+fun linearParam (device : Device) (out : Int) (inputs : Int) =
+  normalParam device (F.sqrt (2.0 / toFloat (out + inputs))) [out, inputs]
+
+fun zerosParam (device : Device) (shape : [Int]) =
+  T.scope (\() -> T.keep (T.requireGrad (T.to device (T.zeros shape))))
+
+fun onesParam (device : Device) (shape : [Int]) =
+  T.scope (\() -> T.keep (T.requireGrad (T.to device (T.ones shape))))
+
+-- A constant that outlives the scope it is made in and records no gradient.
+fun constant (device : Device) (t : Tensor) = T.scope (\() -> T.keep (T.to device t))
+
+-- --- training ----------------------------------------------------------------
+
+-- Scale every gradient so that their joint L2 norm is at most `maxNorm`;
+-- answers the norm before scaling. Gradients are aliases of the parameters'
+-- own, so the scaling is in place.
+fun clipGradNorm (maxNorm : Float) (params : [Tensor]) =
+  T.scope (\() ->
+    let grads = V.concatMap (\p -> match T.grad p with | Just g -> [g] | None -> []) params in
+    -- Summed on the gradients' device; only the total crosses to the CPU.
+    let squares = V.map (\g -> T.sum (T.mul g g)) grads in
+    let total =
+      match V.head squares with
+      | Just first -> T.noGrad (\() -> V.foldl T.add first (V.drop squares 1))
+      | None -> T.zeros []
+    in
+    let norm = F.sqrt (T.item total) in
+    let _ =
+      if norm > maxNorm then
+        let factor = maxNorm / (norm + 0.000001) in
+        V.forEach (\g -> T.mulInPlace (T.to (T.device g) (T.scalar factor)) g) grads
+      else ()
+    in norm)
+
+-- `ema <- decay * ema + (1 - decay) * param`, for each pair, in place.
+fun emaUpdate (decay : Float) (pairs : [(Tensor, Tensor)]) =
+  T.scope (\() ->
+    match V.head pairs with
+    | None -> ()
+    | Just (first, _) ->
+        let d = T.to (T.device first) (T.scalar decay) in
+        V.forEach
+          (\(ema, param) ->
+            let _ = T.mulInPlace d ema in
+            T.addInPlace (1.0 - decay) (T.detach param) ema)
+          pairs)
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+
+fun torch body = toResult (\() -> T.run (\() -> T.scope body))
+
+@test fun permuteMatchesTransposes () =
+  let got =
+    torch (\() ->
+      let x = T.reshape [2, 3, 4] (T.cast Dtype.Float32 (T.arange 0 24)) in
+      (T.shape (permute [2, 0, 1] x), T.toFloats (permute [2, 0, 1] x) == T.toFloats (T.transpose 1 2 (T.transpose 0 1 (T.transpose 1 2 (T.transpose 0 1 x))))))
+  in assertEq got (Ok ([4, 2, 3], True)) "dimension 2 first, then 0, then 1"
+
+@test fun patchesRoundTrip () =
+  let got =
+    torch (\() ->
+      let x = T.randn [2, 3, 8, 8] in
+      let tokens = patchify 4 x in
+      (T.shape tokens, T.allclose 0.0 (unpatchify 4 3 8 tokens) x))
+  in assertEq got (Ok ([2, 4, 48], True)) "four patches of 48 values, and back"
+
+@test fun normsClampsAndShrinks () =
+  let got =
+    torch (\() ->
+      let x = T.fromFloats [1, 2] [3.0, 4.0] in
+      (
+        T.allclose 0.0001 (rmsNorm (T.ones [2]) x) (T.fromFloats [1, 2] [0.8485281, 1.1313708]),
+        T.toFloats (clamp01 (T.fromFloats [3] [0.0 - 2.0, 0.5, 3.0])),
+        T.toFloats (shrink 4 1 (T.reshape [1, 1, 4, 4] (T.cast Dtype.Float32 (T.arange 0 16))))
+      ))
+  in assertEq got (Ok (True, [0.0, 0.5, 1.0], [7.5])) "rms of (3, 4), clamped values, a 4x4 mean"

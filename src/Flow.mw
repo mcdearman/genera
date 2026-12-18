@@ -1,0 +1,133 @@
+-- Flow: the generative process. A rectified flow (flow matching on straight
+-- paths, as in SD3 and FLUX) between noise and images:
+--
+--   z_t = t x + (1 - t) e,      t in [0, 1], e ~ N(0, I)
+--
+-- so t = 0 is pure noise and t = 1 the image, and the velocity along the path
+-- is v = x - e. Sampling integrates dz/dt = v from noise to t = 1.
+--
+-- The network predicts the clean image x (x-prediction), and the loss is
+-- taken on the velocity that prediction implies, v = (x_pred - z_t) / (1 - t):
+-- JiT's finding that predicting x, which lies near the low-dimensional image
+-- manifold, is what lets a transformer work on raw high-dimensional pixels
+-- where predicting e or v directly fails. Training times are drawn
+-- logit-normal (SD3), so the middle of the path, where the work is, is seen
+-- most. A tenth of the classes are dropped to the null class in training,
+-- for classifier-free guidance when sampling.
+
+use Std.Collections.Vector as V
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Nn as Nn
+use Genera.Dit as Dit
+use Genera.Fields as J
+
+-- The settings of the objective and the sampler, from a config's `flow`
+-- object; every one has a default.
+fun settingsOf json =
+  {
+    -- Logit-normal times: t = sigmoid(mean + std * n).
+    timeMean = J.floatOr (0.0 - 0.8) "time_mean" json,
+    timeStd = J.floatOr 0.8 "time_std" json,
+    -- 1 - t is held at least this far from 0 when dividing by it.
+    minGap = J.floatOr 0.05 "min_gap" json,
+    -- Scales the noise against the [-1, 1] images: above 1 for larger images,
+    -- whose pixels are more redundant (JiT, SD3's resolution shift).
+    noiseScale = J.floatOr 1.0 "noise_scale" json,
+    labelDrop = J.floatOr 0.1 "label_drop" json,
+    steps = J.intOr 50 "steps" json,
+    guidance = J.floatOr 3.0 "guidance" json
+  }
+
+-- `t` (batch) shaped to multiply images (batch, c, h, w).
+fun perImage (t : Tensor) = T.reshape [T.size t 0, 1, 1, 1] t
+
+-- The velocity the model's clean-image estimate implies at `z`, time `t`.
+fun velocity flow model (z : Tensor) (t : Tensor) (labels : Tensor) =
+  let xHat = Dit.forward model z t labels in
+  -- max(1 - t, minGap) = relu(1 - t - minGap) + minGap
+  let gap = T.addScalar flow.minGap (T.relu (T.addScalar (1.0 - flow.minGap) (T.neg t))) in
+  T.div (T.sub xHat z) (perImage gap)
+
+-- The training loss of a batch of images in [-1, 1] and their classes.
+fun loss flow model (images : Tensor) (labels : Tensor) =
+  let device = model.device in
+  let batch = T.size images 0 in
+  let noise = T.mulScalar flow.noiseScale (Nn.randnOn device (T.shape images)) in
+  let t = T.sigmoid (T.addScalar flow.timeMean (T.mulScalar flow.timeStd (Nn.randnOn device [batch]))) in
+  let z = T.add (T.mul (perImage t) images) (T.mul (perImage (T.addScalar 1.0 (T.neg t))) noise) in
+  -- Drop a tenth of the labels to the null class, which is index `classes`.
+  let drop = Nn.bernoulliOn device batch flow.labelDrop in
+  let kept = T.mul (T.cast Dtype.Float32 labels) (T.addScalar 1.0 (T.neg drop)) in
+  let dropped = T.cast Dtype.Int64 (T.add kept (T.mulScalar (toFloat model.config.classes) drop)) in
+  T.mseLoss (velocity flow model z t dropped) (T.sub images noise)
+
+-- The guided velocity: the unconditional one, pushed `guidance` times as far
+-- again toward the conditional one. Both are computed in one batch.
+fun guided flow model (z : Tensor) (time : Float) (labels : Tensor) =
+  let batch = T.size z 0 in
+  let device = model.device in
+  let t = T.to device (T.full [2 * batch] time) in
+  let none = T.to device (T.cast Dtype.Int64 (T.full [batch] (toFloat model.config.classes))) in
+  let both = velocity flow model (T.cat 0 [z, z]) t (T.cat 0 [labels, none]) in
+  let cond = T.narrow 0 0 batch both in
+  let uncond = T.narrow 0 batch batch both in
+  if flow.guidance == 1.0 then cond
+  else T.add uncond (T.mulScalar flow.guidance (T.sub cond uncond))
+
+-- Images (batch, 3, size, size) in [-1, 1] for the `Int64` classes `labels`:
+-- Heun's method from noise at t = 0 to t = 1 in `flow.steps` equal steps,
+-- with a final Euler step, as JiT samples.
+fun sample flow model (labels : Tensor) =
+  T.noGrad (\() ->
+    let config = model.config in
+    let batch = T.size labels 0 in
+    let dt = 1.0 / toFloat flow.steps in
+    let start =
+      T.mulScalar flow.noiseScale (Nn.randnOn model.device [batch, config.channels, config.imageSize, config.imageSize])
+    in
+    let step =
+      \z i ->
+        T.scope (\() ->
+          let t0 = toFloat i * dt in
+          let v0 = guided flow model z t0 labels in
+          let euler = T.add z (T.mulScalar dt v0) in
+          if i == flow.steps - 1 then T.keep euler
+          else
+            let v1 = guided flow model euler (t0 + dt) labels in
+            T.keep (T.add z (T.mulScalar (dt / 2.0) (T.add v0 v1))))
+    in V.foldl step start (V.range 0 flow.steps))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+fun tiny () =
+  Dit.configOf
+    (J.parse "{\"image_size\": 8, \"patch\": 4, \"dim\": 32, \"depth\": 1, \"heads\": 2, \"classes\": 3}")
+
+@test fun aFreshModelsLossIsTheVelocitysVariance () =
+  -- A fresh model predicts x = 0, so the implied velocity is -z / (1 - t);
+  -- the loss is finite and positive, and backward reaches the output layer.
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let model = Dit.create (tiny ()) Device.Cpu in
+          let flow = settingsOf (J.parse "{}") in
+          let l = loss flow model (T.mulScalar 0.5 (T.randn [4, 3, 8, 8])) (T.fromInts [4] [0, 1, 2, 0]) in
+          let _ = T.backward l in
+          (T.item l > 0.0, match T.grad model.outW with | Just g -> T.item (T.sum (T.abs g)) > 0.0 | None -> False))))
+  in assertEq got (Ok (True, True)) "a positive loss, and a gradient at the output"
+
+@test fun samplingAnswersImages () =
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let model = Dit.create (tiny ()) Device.Cpu in
+          let flow = { (settingsOf (J.parse "{}")) | steps = 4 } in
+          let images = sample flow model (T.fromInts [2] [0, 2]) in
+          (T.shape images, T.requiresGrad images))))
+  in assertEq got (Ok ([2, 3, 8, 8], False)) "two images, outside the gradient graph"

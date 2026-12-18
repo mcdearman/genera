@@ -1,0 +1,288 @@
+-- Collect: building the photo dataset from Open Images V7.
+--
+-- Open Images is about nine million photos from Flickr under CC BY 2.0, each
+-- verified by people against thousands of image-level labels, actions among
+-- them. The collector:
+--
+-- 1. reads Open Images' class list and finds each of `Categories.all` in it;
+-- 2. streams the image-level labels file (2.7 GB for the training split)
+--    through `awk`, which keeps up to `per_class` positively verified images
+--    per category, giving each image to the rarest of its categories so the
+--    classes stay balanced (`selection.csv`, with every wanted label an image
+--    has, for later multi-label or caption conditioning);
+-- 3. in shards of `shard_size`, downloads the photos from Open Images' public
+--    S3 bucket with `curl --parallel`, center-crops and resizes them to
+--    `image_size` pixels with ImageMagick, and writes each shard as a
+--    safetensors file of `images` (uint8, n x size x size x 3) and `labels`
+--    (int64, n), the image ids in its metadata for attribution;
+-- 4. keeps `dataset.json` up to date, so training can start on the shards
+--    written so far.
+--
+-- Every step skips what is already done, so a collection that stops can be
+-- started again with the same command. The heavy lifting (streaming 2.7 GB of
+-- CSV, decoding JPEGs, parallel HTTP) is done by `awk`, ImageMagick and curl,
+-- driven from here.
+
+use Std.Exn (raise)
+use Std.Json as Json
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Collections.HashMap as H
+use Std.Sort as Sort
+use Std.Path as Path
+use Std.Time as Time
+use Genera.Fields as J
+use Genera.Categories as Categories
+use Genera.Safetensors as St
+
+def metadataUrl = "https://storage.googleapis.com/openimages/v7"
+
+def imageUrl = "https://open-images-dataset.s3.amazonaws.com"
+
+fun settingsOf json =
+  let split = J.textOr "train" "split" json in
+  {
+    out = J.textOr "data/openimages" "out" json,
+    split,
+    imageSize = J.intOr 128 "image_size" json,
+    perClass = J.intOr 400 "per_class" json,
+    shardSize = J.intOr 1024 "shard_size" json,
+    parallel = J.intOr 32 "parallel" json,
+    converters = J.intOr 8 "converters" json,
+    -- Only the first this many categories, for a small trial collection; 0 is all.
+    limitClasses = J.intOr 0 "limit_classes" json,
+    labels =
+      if split == "train" then "${metadataUrl}/oidv7-train-annotations-human-imagelabels.csv"
+      else if split == "validation" then "${metadataUrl}/oidv7-val-annotations-human-imagelabels.csv"
+      else if split == "test" then "${metadataUrl}/oidv7-test-annotations-human-imagelabels.csv"
+      else raise "collect: unknown split ${split}"
+  }
+
+fun say (line : String) = println "collect: ${line}"
+
+-- --- the class list ----------------------------------------------------------
+
+-- Open Images' display name -> label id, from its class description CSV.
+fun classIds (csv : String) =
+  V.foldl
+    (\m line ->
+      let row = S.trimEnd line in
+      match S.indexOf "," row with
+      | None -> m
+      | Just at ->
+          let name = S.drop row (at + 1) in
+          let unquoted =
+            if S.startsWith "\"" name and S.endsWith "\"" name then S.slice name 1 (S.byteLength name - 1)
+            else name
+          in H.insert unquoted (S.take row at) m)
+    H.empty
+    (V.drop (S.lines csv) 1)
+
+-- The categories Open Images knows, numbered in order, with their label ids.
+fun resolve settings (ids : H.HashMap String String) =
+  let wanted =
+    if settings.limitClasses > 0 then V.take Categories.all settings.limitClasses else Categories.all
+  in
+  let found = V.concatMap (\c -> match H.lookup c.name ids with | Just mid -> [(c, mid)] | None -> []) wanted in
+  let missing = V.filter (\c -> match H.lookup c.name ids with | Just _ -> False | None -> True) wanted in
+  let _ =
+    if V.isEmpty missing then ()
+    else say "not in Open Images, skipped: ${S.join ", " (V.map (\c -> c.name) missing)}"
+  in
+  V.map
+    (\(i, (c, mid)) -> { index = i, name = c.name, caption = c.caption, group = c.group, mid })
+    (V.zip (V.range 0 (V.length found)) found)
+
+-- --- choosing images ---------------------------------------------------------
+
+-- Reads `mid,index` lines, then the labels CSV (sorted by image) on standard
+-- input; at each image, of its positively verified wanted labels, picks the
+-- one chosen least so far that is under the cap. Prints
+-- `image,class,all wanted labels`.
+def selectAwk =
+  "BEGIN { FS = \",\" }
+NR == FNR { want[$1] = $2; next }
+FNR == 1 { next }
+{ sub(/\\r$/, \"\", $4) }
+$1 != cur { flush(); cur = $1 }
+($4 + 0) == 1 && ($3 in want) { labs[++n] = want[$3] }
+END { flush() }
+function flush(   best, i, c, all) {
+  if (n == 0) return
+  best = -1
+  for (i = 1; i <= n; i++) {
+    c = labs[i]
+    if (count[c] < cap && (best < 0 || count[c] < count[best])) best = c
+  }
+  if (best >= 0) {
+    count[best]++
+    all = labs[1]
+    for (i = 2; i <= n; i++) all = all \";\" labs[i]
+    print cur \",\" best \",\" all
+  }
+  n = 0
+}
+"
+
+fun select settings classes (meta : String) =
+  let path = "${meta}/selection.csv" in
+  if exists path then say "selection already made: ${path}"
+  else
+    let wanted = "${meta}/wanted.txt" in
+    let _ = St.ok (writeString (wanted, S.join "" (V.map (\c -> "${c.mid},${c.index}\n") classes))) in
+    let script = "${meta}/select.awk" in
+    let _ = St.ok (writeString (script, selectAwk)) in
+    let _ = say "streaming ${settings.labels} (the training split's is 2.7 GB)" in
+    let q = St.quote in
+    let _ =
+      St.shell
+        "curl -sfL ${q settings.labels} | awk -v cap=${settings.perClass} -f ${q script} ${q wanted} - > ${q "${path}.tmp"} && mv ${q "${path}.tmp"} ${q path}"
+    in say "selection written: ${path}"
+
+-- The chosen images: (image id, class index, every wanted label).
+fun selection (meta : String) =
+  V.concatMap
+    (\line ->
+      match S.split "," (S.trimEnd line) with
+      | [] -> []
+      | parts ->
+          (match S.toInt (V.getOr "" parts 1) with
+           | Just label -> [(V.getOr "" parts 0, label, V.getOr "" parts 2)]
+           | None -> []))
+    (S.lines (St.ok (readToString "${meta}/selection.csv")))
+
+-- --- shards ------------------------------------------------------------------
+
+fun shardName (i : Int) =
+  let digits = S.fromInt i in
+  "shard-${S.repeat "0" (max 0 (5 - S.byteLength digits))}${digits}.safetensors"
+
+-- Download, crop, resize and pack one shard's images; answers how many it
+-- holds (photos that are gone or fail to decode are left out).
+fun buildShard settings (out : String) (i : Int) images =
+  let dir = "${out}/tmp-${i}" in
+  let _ = St.ok (createDirAll dir) in
+  let q = St.quote in
+  let s = settings.imageSize in
+  let config =
+    S.join "" (V.map (\(id, _, _) -> "url = \"${imageUrl}/${settings.split}/${id}.jpg\"\noutput = \"${dir}/${id}.jpg\"\n") images)
+  in
+  let _ = St.ok (writeString ("${dir}/curl.cfg", config)) in
+  -- A photo that fails is skipped; curl's own status says only that one did.
+  let _ =
+    run "curl" ["--parallel", "--parallel-max", show settings.parallel, "--retry", "3", "-sfL", "-K", "${dir}/curl.cfg"]
+  in
+  let _ =
+    St.shell
+      "cd ${q dir} && find . -name '*.jpg' -print0 | xargs -0 -r -P ${settings.converters} -n 16 mogrify -define jpeg:size=${2 * s}x${2 * s} -auto-orient -resize ${s}x${s}^ -gravity center -extent ${s}x${s} -strip -colorspace sRGB -type TrueColor -depth 8 -format rgb 2>/dev/null; true"
+  in
+  let bytes = s * s * 3 in
+  let good =
+    V.filter
+      (\(id, _, _) ->
+        match metadata "${dir}/${id}.rgb" with
+        | Ok m -> m.len == bytes
+        | Err _ -> False)
+      images
+  in
+  let n = V.length good in
+  if n == 0 then let _ = St.shell "rm -rf ${q dir}" in 0
+  else
+    -- The photos' bytes, one after another, as one part.
+    let pixels = "${dir}/pixels.bin" in
+    let list = "${dir}/list.txt" in
+    let _ = St.ok (writeString (list, S.join "" (V.map (\(id, _, _) -> "${dir}/${id}.rgb\n") good))) in
+    let _ = St.shell "tr '\\n' '\\0' < ${q list} | xargs -0 cat > ${q pixels}" in
+    let labelsPart = "${dir}/labels.bin" in
+    let _ = St.writeI64 labelsPart (V.map (\(_, label, _) -> label) good) in
+    let _ =
+      St.write
+        "${out}/${shardName i}"
+        [
+          ("source", "Open Images V7 ${settings.split}, ${imageUrl}/${settings.split}/<id>.jpg"),
+          ("license", "CC BY 2.0; authors per image in Open Images' image metadata"),
+          ("image_ids", S.join "," (V.map (\(id, _, _) -> id) good)),
+          ("all_labels", S.join "," (V.map (\(_, _, all) -> all) good))
+        ]
+        [
+          St.entry "images" "U8" [n, s, s, 3] pixels,
+          St.entry "labels" "I64" [n] labelsPart
+        ]
+    in
+    let _ = St.shell "rm -rf ${q dir}" in
+    n
+
+-- How many images the shard at `path` holds, from its header.
+fun shardCount (path : String) =
+  match V.find (\(k, _) -> k == "image_ids") (St.metadataOf path) with
+  | Just (_, ids) -> V.length (S.split "," ids)
+  | None -> 0
+
+fun writeDataset settings (out : String) classes =
+  let shards =
+    tryReadDir out
+    |> V.map (\p -> Path.fileName p)
+    |> V.filter (\name -> S.startsWith "shard-" name and S.endsWith ".safetensors" name)
+    |> Sort.sort
+  in
+  let counts = V.map (\name -> shardCount "${out}/${name}") shards in
+  let json =
+    Json.jObject [
+      ("source", Json.jString "Open Images V7 (https://storage.googleapis.com/openimages/web/index.html)"),
+      ("license", Json.jString "Images CC BY 2.0 by their Flickr authors; labels CC BY 4.0 by Google"),
+      ("split", Json.jString settings.split),
+      ("image_size", Json.jInt settings.imageSize),
+      ("count", Json.jInt (V.sum counts)),
+      ("classes", Json.jArray (V.map (\c ->
+         Json.jObject [
+           ("index", Json.jInt c.index),
+           ("name", Json.jString c.name),
+           ("caption", Json.jString c.caption),
+           ("group", Json.jString c.group),
+           ("mid", Json.jString c.mid)
+         ]) classes)),
+      ("shards", Json.jArray (V.map (\(name, n) -> Json.jObject [("file", Json.jString name), ("count", Json.jInt n)]) (V.zip shards counts)))
+    ]
+  in St.ok (writeString ("${out}/dataset.json", Json.renderIndented json))
+
+fun collect (configPath : String) =
+  let settings = settingsOf (J.field "collect" (J.load configPath)) in
+  let out = settings.out in
+  let meta = "${out}/meta" in
+  let _ = St.ok (createDirAll meta) in
+  let classCsv = "${meta}/classes.csv" in
+  let _ =
+    if exists classCsv then ()
+    else let _ = St.shell "curl -sfL ${St.quote "${metadataUrl}/oidv7-class-descriptions.csv"} -o ${St.quote classCsv}" in ()
+  in
+  let classes = resolve settings (classIds (St.ok (readToString classCsv))) in
+  let _ = say "${V.length classes} categories" in
+  let _ = select settings classes meta in
+  let chosen = selection meta in
+  let shards = (V.length chosen + settings.shardSize - 1) / settings.shardSize in
+  let _ = say "${V.length chosen} images chosen, in ${shards} shards of ${settings.shardSize}" in
+  let _ =
+    V.forEach
+      (\i ->
+        let path = "${out}/${shardName i}" in
+        if exists path then ()
+        else
+          let images = V.slice chosen (i * settings.shardSize) (min (V.length chosen) ((i + 1) * settings.shardSize)) in
+          let (n, ms) = Time.timed (\() -> buildShard settings out i images) in
+          let _ = say "shard ${i + 1}/${shards}: ${n} of ${V.length images} images in ${Time.formatNanos ms}" in
+          writeDataset settings out classes)
+      (V.range 0 shards)
+  in
+  let _ = writeDataset settings out classes in
+  say "done: ${out}/dataset.json"
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+
+@test fun classNamesAreFound () =
+  let ids = classIds "LabelName,DisplayName\r\n/m/0bt9lr,Dog\r\n/m/01xq0k1,Cattle\r\n/m/0x,\"Bat, cricket\"\r\n" in
+  assertEq
+    (H.lookup "Dog" ids, H.lookup "Cattle" ids, H.lookup "Bat, cricket" ids, shardName 12)
+    (Just "/m/0bt9lr", Just "/m/01xq0k1", Just "/m/0x", "shard-00012.safetensors")
+    "plain and quoted names, and shard names"
