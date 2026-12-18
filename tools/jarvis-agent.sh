@@ -24,7 +24,7 @@
 set -u
 branch=${1:?branch}
 token=${2:?token}
-port=${3:-6006}
+port=${3:-7860}
 
 export CARGO_HOME=/home/.cargo RUSTUP_HOME=/home/.rustup MEADOW_HOME=/home/.meadow
 export PATH=/home/.cargo/bin:/home/.meadow/bin:$PATH

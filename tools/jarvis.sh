@@ -28,7 +28,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 state="$root/.jarvis"
 mkdir -p "$state"
-port=6006
+port=7860
 
 : "${JL_API_KEY:=${JARVIS_API_KEY:-}}"
 export JL_API_KEY
@@ -89,6 +89,13 @@ fi
 pkill -f jarvis-agent.sh; pkill -f jarvis_serve.py
 nohup bash /home/genera/tools/jarvis-agent.sh "\$branch" "\$token" $port >> /home/logs/agent.log 2>&1 &
 EOF
+    script_ids() {
+      jl scripts list --json | python3 -c '
+import json, sys
+print(" ".join(str(s["script_id"]) for s in json.load(sys.stdin) if s.get("script_name") == sys.argv[1]))
+' "genera-$branch"
+    }
+    for old in $(script_ids); do jl scripts remove "$old" --yes >/dev/null 2>&1 || jl scripts remove "$old" >/dev/null; done
     jl scripts add "$state/bootstrap.sh" --name "genera-$branch" --json > "$state/script.json"
     script_id=$(jl scripts list --json | python3 -c '
 import json, sys
