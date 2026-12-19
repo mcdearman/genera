@@ -22,7 +22,14 @@ a = pack(torch.randn(1, 16, h, w)).to(torch.bfloat16)
 b = pack(torch.randn(1, 1, 16, h, w, generator=torch.Generator("cpu").manual_seed(seed), dtype=torch.bfloat16))
 torch.manual_seed(seed)
 c = pack(torch.randn(1, 16, h, w).to(torch.bfloat16))
-for name, z in (("a-genera-style", a), ("b-bf16-native", b), ("c-cast-then-pack", c)):
+variants = [("a-genera-style", a), ("b-bf16-native", b), ("c-cast-then-pack", c)]
+if len(sys.argv) > 6 and sys.argv[6] == "more":
+    d = (a.float() * (b.float().std() / a.float().std())).to(torch.bfloat16)
+    e = pack(torch.randn(1, 1, 16, h, w, generator=torch.Generator("cuda").manual_seed(seed), dtype=torch.bfloat16, device="cuda"))
+    f = pack(torch.randn(1, 1, 16, h, w, generator=torch.Generator("cuda").manual_seed(seed), device="cuda")).to(torch.bfloat16)
+    print("torch", torch.__version__)
+    variants = [("d-float32-scaled-to-b", d), ("e-cuda-bf16", e), ("f-cuda-float32", f)]
+for name, z in variants:
     f = z.float()
     print(name, tuple(z.shape), "mean %.4f std %.4f absmax %.3f" % (f.mean(), f.std(), f.abs().max()), flush=True)
     with torch.no_grad():
