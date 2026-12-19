@@ -1,0 +1,9 @@
+# Build against local clones of Neo and Mira instead of their GitHub
+# revisions: copy this file to .cargo/config.toml (it is git-ignored) and
+# adjust the paths.
+[patch."https://github.com/mcdearman/neo"]
+neo = { path = "/home/user/mcdearman/neo/crates/neo" }
+neo-desktop = { path = "/home/user/mcdearman/neo/crates/neo-desktop" }
+
+[patch."https://github.com/mcdearman/mira"]
+mira = { path = "/home/user/mcdearman/mira" }

@@ -71,6 +71,21 @@ the noise tokens.
 meadow run . -- edit /path/to/Qwen-Image-Edit source.png out.png "make the sky purple" steps=50 cfg=4.0 seed=1
 ```
 
+## The app
+
+`app/` is Genera's app, in Rust on Neo and Mira: sessions on the left, a
+conversation in which each instruction edits the picture before, and a viewer
+drawn by Mira's renderer. It talks to Genera's server, which runs the
+generator wherever the GPU is:
+
+```sh
+meadow run . -- serve /path/to/Qwen-Image 8770     # the server (or: cd app && cargo run -p genera-mock)
+cd app && cargo run --release -p genera-app        # the app
+```
+
+[docs/app.md](docs/app.md) has the API, running the server on Jarvis Labs,
+the Android build and what is still missing.
+
 ## The dataset
 
 `collect` builds it from [Open Images V7](https://storage.googleapis.com/openimages/web/index.html):

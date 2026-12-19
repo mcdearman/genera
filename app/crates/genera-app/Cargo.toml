@@ -1,0 +1,23 @@
+[package]
+name = "genera-app"
+description = "Genera's app: sessions, a conversation with the generator, and a viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "genera"
+path = "src/main.rs"
+
+[dependencies]
+genera-client.workspace = true
+genera-viewer.workspace = true
+neo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+png.workspace = true
+# Shared pieces of Neo's apps: the modal sheet, notices, section labels.
+neo-desktop.workspace = true
+
+[dev-dependencies]
+genera-mock = { path = "../genera-mock" }

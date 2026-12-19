@@ -1,0 +1,20 @@
+[package]
+name = "genera-mock"
+description = "A stand-in for Genera's server: the same API, answered with placeholder images"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "genera-mock"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+genera-client.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny_http = "0.12"
+png.workspace = true
