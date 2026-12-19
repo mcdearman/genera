@@ -1,8 +1,9 @@
 #!/bin/sh
 # Collect a dataset in fresh processes of a few shards each, until done:
 #   tools/collect.sh <config>
-# (The collector slows to a crawl when one process builds many shards; each
-# run stops after the config's `shards_per_run` and the next resumes.)
+# (Each run stops after the config's `shards_per_run` and the next resumes.
+# One process used to slow to a crawl after a few shards; that is fixed, and
+# `meadow run . -- collect <config>` with `shards_per_run` 0 builds them all.)
 set -u
 config=${1:?usage: tools/collect.sh <config>}
 for run in $(seq 1 500); do
