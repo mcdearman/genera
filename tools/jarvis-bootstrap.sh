@@ -20,14 +20,30 @@ port=@PORT@
 mkdir -p "/home/www/serve/$token"
 ln -sfn /home/logs "/home/www/serve/$token/logs"
 (setsid nohup python3 -m http.server "$port" --bind 0.0.0.0 --directory /home/www/serve > /dev/null 2>&1 < /dev/null &)
-command -v git > /dev/null || (apt-get update -qq && apt-get install -y -qq git)
-if [ -d /home/genera/.git ]; then
-  git -C /home/genera fetch -q origin "$branch" && git -C /home/genera reset -q --hard FETCH_HEAD
-else
-  git clone -q -b "$branch" https://github.com/mcdearman/genera /home/genera
-fi
-pkill -f jarvis-agent.sh
-sleep 1
-pkill -f "http.server $port"
-(setsid nohup bash /home/genera/tools/jarvis-agent.sh "$branch" "$token" "$port" >> /home/logs/agent.log 2>&1 < /dev/null &)
-echo "$(date -u +%FT%TZ) agent started"
+# The startup script runs before the container's DNS works ("Could not resolve
+# host: github.com"), so the rest waits for the network in the background and
+# the script itself returns at once.
+start() {
+  for try in $(seq 1 120); do
+    if [ -d /home/genera/.git ]; then
+      git -C /home/genera fetch -q origin "$branch" && git -C /home/genera reset -q --hard FETCH_HEAD && break
+    else
+      rm -rf /home/genera
+      git clone -q -b "$branch" https://github.com/mcdearman/genera /home/genera && break
+    fi
+    echo "$(date -u +%FT%TZ) no network yet (try $try), retrying in 10s"
+    sleep 10
+  done
+  if [ ! -f /home/genera/tools/jarvis-agent.sh ]; then
+    echo "$(date -u +%FT%TZ) could not fetch the repository; the log server stays up"
+    return 1
+  fi
+  pkill -f jarvis-agent.sh
+  sleep 1
+  # The agent serves the same port itself.
+  pkill -f "http.server $port"
+  setsid nohup bash /home/genera/tools/jarvis-agent.sh "$branch" "$token" "$port" >> /home/logs/agent.log 2>&1 < /dev/null &
+  echo "$(date -u +%FT%TZ) agent started"
+}
+(start &)
+echo "$(date -u +%FT%TZ) bootstrap done; fetching the repository in the background"
