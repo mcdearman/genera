@@ -2,13 +2,10 @@
 --
 -- A grid of images is laid out in torch, read back as bytes, written as raw
 -- RGB, and handed to ImageMagick's `convert` for the PNG encoding. Reading
--- photos for the dataset is `Collect`'s, also through ImageMagick. `loadRgb`
--- reads one image the same way and wraps the raw bytes in a safetensors
--- header, so they reach torch without passing through Meadow. These become
--- MeadowTorch calls if it gains image I/O (requested upstream).
+-- photos for the dataset is `Collect`'s, also through ImageMagick; `loadRgb`
+-- reads one image with MeadowTorch's `readImage`.
 
 use Std.Exn (raise)
-use Std.String as S
 use Std.Collections.Vector as V
 use Torch as T
 use Torch (Tensor, Device, Dtype)
@@ -49,20 +46,7 @@ fun savePng (path : String) (cols : Int) (images : Tensor) =
         "convert -size ${cols * s}x${rows * s} -depth 8 rgb:${St.quote raw} ${St.quote path} && rm -f ${St.quote raw}"
     in path
 
--- The image at `path` (any format ImageMagick reads; its first frame, alpha
--- dropped) as (3, height, width) float32 values 0..255 on the CPU.
-fun loadRgb (path : String) =
-  let size = S.split " " (S.trim (St.shell "identify -format '%w %h' ${St.quote "${path}[0]"}")) in
-  let number = \i -> match S.toInt (V.getOr "" size i) with | Just n -> n | None -> raise "images: cannot read the size of ${path}" in
-  let width = number 0 in
-  let height = number 1 in
-  let dir = S.trim (St.shell "mktemp -d") in
-  let raw = "${dir}/image.rgb" in
-  let file = "${dir}/image.safetensors" in
-  let _ = St.shell "convert ${St.quote "${path}[0]"} -alpha off -colorspace sRGB -type TrueColor -depth 8 rgb:${St.quote raw}" in
-  let _ = St.write file [] [St.entry "image" "U8" [height, width, 3] raw] in
-  let w = T.openWeights file in
-  let image = T.scope (\() -> T.keep (T.permute [2, 0, 1] (T.cast Dtype.Float32 (T.weight w "image")))) in
-  let _ = T.closeWeights w in
-  let _ = St.shell "rm -rf ${St.quote dir}" in
-  image
+-- The image at `path` (PNG, JPEG and the other formats MeadowTorch's
+-- `readImage` decodes; alpha dropped, as Pillow's `convert("RGB")` does) as
+-- (3, height, width) float32 values 0..255 on the CPU.
+fun loadRgb (path : String) = T.scope (\() -> T.keep (T.cast Dtype.Float32 (T.readImage path)))
