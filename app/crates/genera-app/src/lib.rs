@@ -52,6 +52,7 @@ pub enum Msg {
     ConfirmDelete,
     CancelDelete,
     ToggleDrawer,
+    CloseDrawer,
 
     Prompt(Action),
     Send,
@@ -213,6 +214,11 @@ impl GeneraApp {
         if let Some(p) = &self.proxy {
             p.send(m);
         }
+    }
+
+    /// Whether the sessions' drawer is out (the phone layout).
+    pub fn drawer_open(&self) -> bool {
+        self.drawer
     }
 
     /// Whether a turn of the open session is waiting for the server.
@@ -561,6 +567,7 @@ impl App for GeneraApp {
                 }
             }
             Msg::ToggleDrawer => self.drawer = !self.drawer,
+            Msg::CloseDrawer => self.drawer = false,
 
             Msg::Prompt(action) => {
                 self.prompt.apply(action);
@@ -683,6 +690,11 @@ impl App for GeneraApp {
                     self.viewer.set_orbit(self.viewer.orbit().zoomed(delta.y.signum()));
                     self.frames = self.frames.max(1);
                 }
+                // Two fingers: spread to come closer, by as much as they spread.
+                ViewportEvent::Pinch(_, factor) if factor > 0.0 => {
+                    self.viewer.set_orbit(self.viewer.orbit().zoomed(10.0 * (1.0 - 1.0 / factor)));
+                    self.frames = self.frames.max(1);
+                }
                 _ => {}
             },
             Msg::ResetView => {
@@ -722,11 +734,9 @@ impl App for GeneraApp {
                     .push(top)
                     .push(container(self.viewer_pane()).surface(Surface::Card).width(Length::Fill).height(Length::Portion(2)))
                     .push(container(self.conversation()).width(Length::Fill).height(Length::Portion(3)));
-                if self.drawer {
-                    modal(body, container(self.sidebar()).height(520.0), 320.0, Msg::ToggleDrawer)
-                } else {
-                    body.into()
-                }
+                // The sessions slide in from the left, over the rest.
+                let sessions = container(self.sidebar()).padding([10.0, 10.0, 12.0, 12.0]).width(Length::Fill).height(Length::Fill);
+                drawer(body, sessions, self.drawer, Msg::CloseDrawer).width(300.0).into()
             }
         };
         let main = if let Some((id, _)) = self.deleting.as_ref().map(|id| (id, ())) {
@@ -923,7 +933,7 @@ impl GeneraApp {
             .height(Length::Fill)
             .push(header)
             .push(container(shown).width(Length::Fill).height(Length::Fill).padding([0.0, 10.0]))
-            .push(container(text("Drag to turn · scroll to zoom · double-click to face it").role(TextRole::Caption).tone(Tone::Faint)).padding([6.0, 12.0, 10.0, 12.0]))
+            .push(container(text(if cfg!(target_os = "android") { "Drag to turn · pinch to zoom · double-tap to face it" } else { "Drag to turn · scroll to zoom · double-click to face it" }).role(TextRole::Caption).tone(Tone::Faint)).padding([6.0, 12.0, 10.0, 12.0]))
             .into()
     }
 

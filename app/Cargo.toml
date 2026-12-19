@@ -17,8 +17,8 @@ genera-app = { path = "crates/genera-app" }
 # The user's own stack, from GitHub at revisions known to work together (Mira
 # pins the same Neo). To build against local clones instead, copy
 # .cargo/config.toml.example to .cargo/config.toml.
-neo = { git = "https://github.com/mcdearman/neo", rev = "d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc" }
-neo-desktop = { git = "https://github.com/mcdearman/neo", rev = "d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc" }
+neo = { git = "https://github.com/mcdearman/neo", rev = "d5d8536c3cac516ff312f4f53d0cab2c0b811096" }
+neo-desktop = { git = "https://github.com/mcdearman/neo", rev = "d5d8536c3cac516ff312f4f53d0cab2c0b811096" }
 mira = { git = "https://github.com/mcdearman/mira", rev = "01d81a0ef8178a3e7a96b87a046a714724e30de1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

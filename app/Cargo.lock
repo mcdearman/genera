@@ -189,7 +189,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -197,12 +197,15 @@ dependencies = [
 [[package]]
 name = "armature"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=f11a2322c8bdaea1809ee4f82250800963706045#f11a2322c8bdaea1809ee4f82250800963706045"
+source = "git+https://github.com/mcdearman/armature?rev=9ca3fb23b02eb7947a5fc63ce4a226fc62670299#9ca3fb23b02eb7947a5fc63ce4a226fc62670299"
 dependencies = [
  "arboard",
  "armature-render",
  "cc",
+ "jni 0.21.1",
+ "log",
  "muda",
+ "ndk-context",
  "objc2 0.6.5",
  "pollster 1.0.3",
  "raw-window-handle",
@@ -215,7 +218,7 @@ dependencies = [
 [[package]]
 name = "armature-render"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=f11a2322c8bdaea1809ee4f82250800963706045#f11a2322c8bdaea1809ee4f82250800963706045"
+source = "git+https://github.com/mcdearman/armature?rev=9ca3fb23b02eb7947a5fc63ce4a226fc62670299#9ca3fb23b02eb7947a5fc63ce4a226fc62670299"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -1092,7 +1095,7 @@ dependencies = [
  "vec_map",
  "wasm-bindgen",
  "web-sys",
- "windows 0.62.2",
+ "windows 0.54.0",
 ]
 
 [[package]]
@@ -1205,7 +1208,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.54.0",
 ]
 
 [[package]]
@@ -1984,7 +1987,7 @@ dependencies = [
 [[package]]
 name = "neo"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/neo?rev=d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc#d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc"
+source = "git+https://github.com/mcdearman/neo?rev=d5d8536c3cac516ff312f4f53d0cab2c0b811096#d5d8536c3cac516ff312f4f53d0cab2c0b811096"
 dependencies = [
  "armature",
  "armature-render",
@@ -1994,7 +1997,7 @@ dependencies = [
 [[package]]
 name = "neo-desktop"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/neo?rev=d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc#d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc"
+source = "git+https://github.com/mcdearman/neo?rev=d5d8536c3cac516ff312f4f53d0cab2c0b811096#d5d8536c3cac516ff312f4f53d0cab2c0b811096"
 dependencies = [
  "chrono",
  "neo",
@@ -2004,7 +2007,7 @@ dependencies = [
 [[package]]
 name = "neo-theme"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/neo?rev=d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc#d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc"
+source = "git+https://github.com/mcdearman/neo?rev=d5d8536c3cac516ff312f4f53d0cab2c0b811096#d5d8536c3cac516ff312f4f53d0cab2c0b811096"
 dependencies = [
  "armature-render",
 ]
@@ -2472,7 +2475,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.45.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

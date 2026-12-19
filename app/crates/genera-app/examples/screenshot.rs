@@ -87,13 +87,18 @@ fn main() -> Result<(), String> {
     // The same sessions on a phone.
     let phone = GeneraApp::new(store.clone()).with_layout(Layout::Phone);
     let mut p = Harness::new(phone, Size::new(400.0, 860.0))?;
+    // As on Android: no title bar, and the view clear of a status bar.
+    p.set_full_screen(true);
+    p.set_safe_area(Some(neo::Rect::new(0.0, 24.0, 400.0, 836.0)));
     for _ in 0..4 {
         p.frame(Duration::from_millis(50), 1.0);
     }
     p.save_png(out.join("6-phone.png"), 1.0).map_err(|e| e.to_string())?;
-    p.app().post(Msg::ToggleDrawer);
-    p.frame(Duration::from_millis(16), 1.0);
-    p.frame(Duration::from_millis(50), 1.0);
+    p.send(Msg::ToggleDrawer);
+    // The drawer slides out.
+    for _ in 0..20 {
+        p.frame(Duration::from_millis(20), 1.0);
+    }
     p.save_png(out.join("7-phone-drawer.png"), 1.0).map_err(|e| e.to_string())?;
 
     let sessions = store.list();
