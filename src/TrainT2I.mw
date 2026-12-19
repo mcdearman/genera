@@ -1,0 +1,333 @@
+-- TrainT2I: training the text-to-image model, and drawing images from it.
+--
+--   meadow run . -- train-t2i configs/t2i-250m-256.json
+--   meadow run . -- t2i <run dir> <out.png> "<prompt>" [steps=30] [cfg=4.0] [seed=0] [count=4] [shift=1.0]
+--
+-- The data is a caption dataset (`Captions`) with tokens and latents
+-- (`Latents`); a step draws a batch of latents and caption ids, runs the
+-- frozen text encoder on the captions (`TextEncoder`, bfloat16, no
+-- gradients), drops a tenth of the captions, and takes the flow-matching
+-- loss (`LatentFlow`) of the transformer (`LatentDit`).
+--
+-- The recipe: AdamW at a constant rate after a linear warmup (set with
+-- `setLearningRate`, so AdamW's moments are untouched), gradient clipping,
+-- an EMA of the weights, and on CUDA bfloat16 autocast with float32 master
+-- weights and TF32 for what stays in float32.
+--
+-- A run lives in `runs/<name>/`, as `train`'s do: the config, `metrics.jsonl`,
+-- sample grids of the config's `prompts` from the EMA weights, decoded by the
+-- VAE, in `samples/` (the prompts in `samples/prompts.txt`, in grid order),
+-- and `checkpoint.safetensors` (`saveWeights`: `step`, `model.*`, `ema.*`).
+-- Running the config again resumes. MeadowTorch cannot save AdamW's moments
+-- yet, so a resumed run starts them afresh, with a short warmup
+-- (`resume_warmup`) so the first steps' sign-like updates stay small.
+
+use Std.Exn (raise)
+use Std.Json as Json
+use Std.String as S
+use Std.Time as Time
+use Std.Collections.Vector as V
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Fields as J
+use Genera.Nn as Nn
+use Genera.Bpe as Bpe
+use Genera.QwenVae as QwenVae
+use Genera.TextEncoder as TextEncoder
+use Genera.Latents as Latents
+use Genera.LatentDit as LatentDit
+use Genera.LatentFlow as LatentFlow
+use Genera.Images as Images
+use Genera.Safetensors as St
+use Genera.Train as Train
+
+fun settingsOf json =
+  {
+    batch = J.intOr 256 "batch" json,
+    -- Each step's batch in pieces of this many, their gradients summed, when
+    -- the whole batch's activations do not fit (0: the whole batch at once).
+    microBatch = J.intOr 0 "micro_batch" json,
+    steps = J.intOr 100000 "steps" json,
+    lr = J.floatOr 0.0001 "lr" json,
+    warmup = J.intOr 2000 "warmup" json,
+    resumeWarmup = J.intOr 500 "resume_warmup" json,
+    weightDecay = J.floatOr 0.0 "weight_decay" json,
+    gradClip = J.floatOr 1.0 "grad_clip" json,
+    ema = J.floatOr 0.9999 "ema" json,
+    seed = J.intOr 0 "seed" json,
+    bf16 = J.boolOr True "bf16" json,
+    logEvery = J.intOr 50 "log_every" json,
+    sampleEvery = J.intOr 2500 "sample_every" json,
+    checkpointEvery = J.intOr 5000 "checkpoint_every" json,
+    sampleColumns = J.intOr 4 "sample_columns" json
+  }
+
+fun objectOr (name : String) json = if J.has name json then J.field name json else J.parse "{}"
+
+-- Everything a run's config names.
+fun runOf config =
+  {
+    name = J.text (J.field "name" config),
+    dataDir = J.text (J.field "data" config),
+    vae = J.text (J.field "vae" config),
+    text = TextEncoder.settingsOf (J.field "text" config),
+    flow = LatentFlow.settingsOf (objectOr "flow" config),
+    latents = Latents.settingsOf (objectOr "latents" config),
+    -- Device names: `Train.deviceOf` resolves them inside `T.run`.
+    device = J.textOr "auto" "device" config,
+    dataDevice = J.textOr (J.textOr "auto" "device" config) "data_device" config,
+    prompts = if J.has "prompts" config then J.texts (J.field "prompts" config) else ["a photo of a dog"]
+  }
+
+-- The dtype the frozen networks run in on `device`.
+fun frozenDtype (device : Device) = if device == Device.Cuda then Dtype.BFloat16 else Dtype.Float32
+
+-- Run `body` under bfloat16 autocast when training in bf16 on CUDA.
+fun mixed (on : Bool) (device : Device) body =
+  if on and device == Device.Cuda then T.autocast Device.Cuda Dtype.BFloat16 body else body ()
+
+fun checkpointPath (dir : String) = "${dir}/checkpoint.safetensors"
+
+fun saveCheckpoint (dir : String) (step : Int) model ema =
+  T.noGrad (\() ->
+    T.saveWeights (checkpointPath dir) (V.concat [
+      [("step", T.fromInts [1] [step])],
+      V.map (\(n, t) -> ("model.${n}", t)) (LatentDit.parameters model),
+      V.map (\(n, t) -> ("ema.${n}", t)) (LatentDit.parameters ema)
+    ]))
+
+fun checkpointStep (path : String) =
+  let w = T.openWeights path in
+  let step = V.getOr 0 (T.toInts (T.weight w "step")) 0 in
+  let _ = T.closeWeights w in
+  step
+
+fun loadWeights (path : String) (prefix : String) (trainable : Bool) model =
+  let w = T.openWeights path in
+  let loaded =
+    LatentDit.rebuild model (\name ->
+      T.scope (\() ->
+        let t = T.to model.device (T.weight w "${prefix}${name}") in
+        T.keep (if trainable then T.requireGrad t else t)))
+  in
+  let _ = T.closeWeights w in
+  loaded
+
+-- Text states and masks of `prompts`, belonging to the caller's scope.
+fun encodePrompts enc tok (prompts : [String]) =
+  let rows = V.map (TextEncoder.tokenize tok enc.settings.maxTokens) prompts in
+  let n = V.length prompts in
+  let lengths = V.map snd rows in
+  let ids = T.fromInts [n, enc.settings.maxTokens] (V.concatMap fst rows) in
+  let text = TextEncoder.encode enc ids lengths in
+  (text, TextEncoder.maskOf (T.to enc.qwen.device (T.fromInts [n] lengths)) (T.size text 1))
+
+-- Decoded images (batch, 3, 8 size, 8 size) in [-1, 1], float32, of
+-- normalized latents.
+fun decode vae (latents : Tensor) =
+  T.noGrad (\() -> T.cast Dtype.Float32 (QwenVae.decode vae (QwenVae.denormalize vae (T.cast vae.dtype latents))))
+
+fun sampleGrid run settings model vae (text : Tensor) (mask : Tensor) (seed : Int) (path : String) =
+  T.scope (\() ->
+    let _ = T.manualSeed seed in
+    let latents = mixed settings.bf16 model.device (\() -> LatentFlow.sample run.flow model text mask) in
+    let images = decode vae latents in
+    let n = T.size images 0 in
+    let columns = if n % settings.sampleColumns == 0 then settings.sampleColumns else 1 in
+    Images.savePng path columns images)
+
+fun log (dir : String) (fields : [(String, Json.Json)]) =
+  let line = Json.render (Json.jObject fields) in
+  let _ = println line in
+  St.ok (appendString ("${dir}/metrics.jsonl", "${line}\n"))
+
+fun train (configPath : String) =
+  let config = J.load configPath in
+  let run = runOf config in
+  let dir = Train.runDir run.name in
+  let settings = settingsOf (objectOr "train" config) in
+  let _ = St.ok (createDirAll "${dir}/samples") in
+  let _ = St.ok (writeString ("${dir}/config.json", Json.renderIndented config)) in
+  let _ = St.ok (writeString ("${dir}/samples/prompts.txt", S.concatAll (V.map (\p -> "${p}\n") run.prompts))) in
+  T.run (\() ->
+    T.scope (\() ->
+      let device = Train.deviceOf run.device in
+      let _ = T.manualSeed settings.seed in
+      let _ = if device == Device.Cuda then T.setFloat32MatmulPrecision "high" else () in
+      let (ds, loading) = Time.timed (\() -> Latents.load run.dataDir run.latents (Train.deviceOf run.dataDevice)) in
+      let enc = TextEncoder.load run.text (frozenDtype device) device in
+      let vae = QwenVae.load run.vae (frozenDtype device) device in
+      let tok = Bpe.load run.text.tokenizer in
+      let modelConfig = LatentDit.configOf (J.field "model" config) enc.dim in
+      let latentSize = T.size (match V.head ds.chunks with | Just c -> c.latents | None -> raise "no data") 2 in
+      let _ =
+        if latentSize != modelConfig.latentSize then raise "the data's latents are ${latentSize} a side and the model's ${modelConfig.latentSize}"
+        else ()
+      in
+      let fresh = LatentDit.create modelConfig device in
+      let path = checkpointPath dir in
+      let resumed = exists path in
+      let start = if resumed then checkpointStep path else 0 in
+      let model = if resumed then loadWeights path "model." True fresh else fresh in
+      let ema = if resumed then loadWeights path "ema." False fresh else LatentDit.copy model in
+      let params = V.map snd (LatentDit.parameters model) in
+      let pairs = V.zip (V.map snd (LatentDit.parameters ema)) params in
+      let optimizer = T.adamw settings.lr settings.weightDecay params in
+      let _ =
+        println
+          "${run.name}: ${LatentDit.parameterCount model} parameters on ${device:?}; ${ds.count} images in ${ds.shards} shards, ${ds.narratives} narratives, loaded in ${Time.formatNanos loading}; text: ${enc.used} of ${enc.total} layers, width ${enc.dim}${if resumed then "; resuming at step ${start}" else ""}"
+      in
+      let (sampleText, sampleMask) = encodePrompts enc tok run.prompts in
+      let warmup = if resumed then settings.resumeWarmup else settings.warmup in
+      let micro = if settings.microBatch > 0 and settings.microBatch < settings.batch then settings.microBatch else settings.batch in
+      let pieces = settings.batch / micro in
+      let _ = if pieces * micro != settings.batch then raise "micro_batch ${micro} does not divide batch ${settings.batch}" else () in
+      let step =
+        \(state : { loss : Float, norm : Float, tokens : Int, since : Int, began : Int }) (i : Int) ->
+          let s = if warmup > 0 then Train.fmin 1.0 (toFloat (i - start + 1) / toFloat warmup) else 1.0 in
+          let _ = T.setLearningRate optimizer (settings.lr * s) in
+          let (loss, norm, tokens) =
+            T.scope (\() ->
+              let _ = T.zeroGrads optimizer in
+              let (l, tokens) =
+                V.foldl
+                  (\(sum, count) _ ->
+                    T.scope (\() ->
+                      let (latents, ids, lengths, list) = Latents.batch ds micro device in
+                      let text = TextEncoder.encode enc ids list in
+                      let mask = LatentFlow.dropCaptions run.flow (TextEncoder.maskOf lengths (T.size text 1)) in
+                      let l = mixed settings.bf16 device (\() -> LatentFlow.loss run.flow model latents text mask) in
+                      let _ = T.backward (T.mulScalar (1.0 / toFloat pieces) l) in
+                      (sum + T.item l / toFloat pieces, count + V.sum list)))
+                  (0.0, 0)
+                  (V.range 0 pieces)
+              in
+              let norm = if settings.gradClip > 0.0 then T.clipGradNorm settings.gradClip params else 0.0 in
+              let _ = T.step optimizer in
+              let decay = Train.fmin settings.ema (toFloat (i + 1) / toFloat (i + 10)) in
+              let _ = T.noGrad (\() -> V.forEach (\(e, p) -> T.lerpInPlace (1.0 - decay) p e) pairs) in
+              (l, norm, tokens))
+          in
+          let done = i + 1 in
+          let state1 = { loss = state.loss + loss, norm = state.norm + norm, tokens = state.tokens + tokens, since = state.since + 1, began = state.began } in
+          let state2 =
+            if done % settings.logEvery == 0 or done == settings.steps then
+              let now = Time.now () in
+              let seconds = toFloat (now - state.began) / 1000.0 in
+              let _ =
+                log dir [
+                  ("step", Json.jInt done),
+                  ("loss", Json.Json.Float (state1.loss / toFloat state1.since)),
+                  ("grad_norm", Json.Json.Float (state1.norm / toFloat state1.since)),
+                  ("lr", Json.Json.Float (settings.lr * s)),
+                  ("caption_tokens", Json.Json.Float (toFloat state1.tokens / toFloat (state1.since * settings.batch))),
+                  ("images_per_sec", Json.Json.Float (toFloat (state1.since * settings.batch) / Train.fmax 0.001 seconds))
+                ]
+              in { loss = 0.0, norm = 0.0, tokens = 0, since = 0, began = now }
+            else state1
+          in
+          let _ =
+            if done % settings.sampleEvery == 0 or done == settings.steps then
+              let out = sampleGrid run settings ema vae sampleText sampleMask (settings.seed + 1) "${dir}/samples/step-${Train.padded done}.png" in
+              println "samples: ${out}"
+            else ()
+          in
+          let _ =
+            if done % settings.checkpointEvery == 0 or done == settings.steps then
+              let (_, ns) = Time.timed (\() -> saveCheckpoint dir done model ema) in
+              println "checkpoint at step ${done} (${Time.formatNanos ns})"
+            else ()
+          in
+          state2
+      in
+      let _ = V.foldl step { loss = 0.0, norm = 0.0, tokens = 0, since = 0, began = Time.now () } (V.range start settings.steps) in
+      let _ = T.freeOptimizer optimizer in
+      println "${run.name}: trained to step ${settings.steps}"))
+
+-- --- drawing images ----------------------------------------------------------
+
+fun option (options : [String]) (key : String) (fallback : String) =
+  match V.find (\o -> S.startsWith "${key}=" o) options with
+  | Just o -> S.drop o (S.byteLength key + 1)
+  | None -> fallback
+
+fun floatOption (options : [String]) (key : String) (fallback : Float) =
+  match Json.parse (option options key "") with
+  | Ok v -> (match Json.asFloat v with | Just x -> x | None -> fallback)
+  | Err _ -> fallback
+
+fun intOption (options : [String]) (key : String) (fallback : Int) =
+  match S.toInt (option options key "") with
+  | Just n -> n
+  | None -> fallback
+
+-- `t2i <run dir> <out.png> <prompt> [steps=…] [cfg=…] [seed=…] [count=4] [shift=…]`:
+-- `count` images of the prompt from the run's EMA weights, in a row.
+fun command (args : [String]) =
+  let dir = V.getOr "" args 0 in
+  let out = V.getOr "" args 1 in
+  let prompt = V.getOr "" args 2 in
+  let options = V.drop args 3 in
+  if S.isEmpty dir or S.isEmpty out or S.isEmpty prompt then
+    println "usage: t2i <run dir> <out.png> <prompt> [steps=30] [cfg=4.0] [seed=0] [count=4] [shift=1.0]"
+  else
+    let config = J.load "${dir}/config.json" in
+    let run0 = runOf config in
+    let settings = settingsOf (objectOr "train" config) in
+    let flow =
+      {
+        run0.flow | steps = intOption options "steps" run0.flow.steps,
+        guidance = floatOption options "cfg" run0.flow.guidance,
+        shift = floatOption options "shift" run0.flow.shift
+      }
+    in
+    let run = { run0 | flow = flow } in
+    let count = intOption options "count" 4 in
+    T.run (\() ->
+      T.scope (\() ->
+        let device = Train.deviceOf run.device in
+        let enc = TextEncoder.load run.text (frozenDtype device) device in
+        let vae = QwenVae.load run.vae (frozenDtype device) device in
+        let tok = Bpe.load run.text.tokenizer in
+        let modelConfig = LatentDit.configOf (J.field "model" config) enc.dim in
+        let ema = loadWeights (checkpointPath dir) "ema." False (LatentDit.create modelConfig device) in
+        let (text, mask) = encodePrompts enc tok (V.replicate count prompt) in
+        let path = sampleGrid run { settings | sampleColumns = count } ema vae text mask (intOption options "seed" 0) out in
+        println path))
+
+-- `t2i-params <config.json> [text width]`: the model's parameters, without
+-- loading anything (the text width defaults to Qwen2.5-1.5B's 1536).
+fun paramsCommand (args : [String]) =
+  let config = J.load (V.getOr "" args 0) in
+  let textDim = intOption (V.drop args 1) "text_dim" 1536 in
+  T.run (\() ->
+    T.scope (\() ->
+      let model = LatentDit.create (LatentDit.configOf (J.field "model" config) textDim) Device.Cpu in
+      let count = \(pick : String -> Bool) -> V.foldl (\n (name, t) -> if pick name then n + T.numel t else n) 0 (LatentDit.parameters model) in
+      let blocks = count (\n -> S.startsWith "blocks." n) in
+      let mods = count (\n -> S.contains ".mod." n) in
+      println "${LatentDit.parameterCount model} parameters: ${blocks} in blocks (${count (\n -> S.contains ".image." n)} image stream, ${count (\n -> S.contains ".text." n)} text stream), ${mods} of them modulation; ${LatentDit.parameterCount model - blocks} outside"))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+
+@test fun checkpointsRoundTrip () =
+  let dir = "target/test-train-t2i" in
+  let _ = createDirAll dir in
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let config = LatentDit.configOf (J.parse "{\"latent_size\": 4, \"channels\": 4, \"patch\": 2, \"dim\": 16, \"depth\": 2, \"heads\": 2}") 8 in
+          let model = LatentDit.create config Device.Cpu in
+          let _ = V.forEach (\(_, p) -> T.addInPlace 0.1 (T.randn (T.shape p)) p) (LatentDit.parameters model) in
+          let ema = LatentDit.copy model in
+          let _ = saveCheckpoint dir 1234 model ema in
+          let back = loadWeights (checkpointPath dir) "model." True (LatentDit.create config Device.Cpu) in
+          let same =
+            V.all (\((_, a), (_, b)) -> T.allclose 0.0 a b) (V.zip (LatentDit.parameters model) (LatentDit.parameters back))
+          in
+          (checkpointStep (checkpointPath dir), same, T.requiresGrad back.outW))))
+  in assertEq got (Ok (1234, True, True)) "the step and every weight come back"

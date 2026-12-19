@@ -1,0 +1,20 @@
+{
+  "name": "t2i-cpu",
+  "data": "data/captions-trial",
+  "device": "cpu",
+  "vae": "data/qwen-image-vae",
+  "text": { "model": "data/tiny-qwen2", "layers": 0, "max_tokens": 128, "chunks": 2 },
+  "model": { "latent_size": 16, "channels": 16, "patch": 2, "dim": 128, "depth": 3, "heads": 4 },
+  "flow": { "time_mean": 0.0, "time_std": 1.0, "shift": 1.0, "caption_drop": 0.1, "steps": 10, "guidance": 3.0 },
+  "latents": { "chunk_shards": 2, "label_rate": 0.2, "flip": true },
+  "train": {
+    "batch": 32, "micro_batch": 16, "steps": 800, "lr": 0.0005, "warmup": 50, "ema": 0.99, "bf16": false,
+    "log_every": 50, "sample_every": 400, "checkpoint_every": 400, "sample_columns": 4
+  },
+  "prompts": [
+    "A dog on the grass.",
+    "There are buildings and trees, and at the top there is the sky.",
+    "a photo of a car and a road",
+    "A man holding a guitar on the stage."
+  ]
+}

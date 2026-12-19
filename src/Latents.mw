@@ -29,6 +29,8 @@ use Std.String as S
 use Std.Collections.Vector as V
 use Std.Num.Float as F
 use Std.Time as Time
+use Std.Path as Path
+use Std.Sort as Sort
 use Torch as T
 use Torch (Tensor, Device, Dtype)
 use Genera.Fields as J
@@ -142,12 +144,17 @@ fun settingsOf json =
     flip = J.boolOr True "flip" json
   }
 
--- The shards of `dir` ready for training: with captions, tokens and latents.
+-- The shards of `dir` ready for training, with tokens and latents, by their
+-- image shard's name. The image shards themselves are not needed once
+-- encoded, and can be deleted to free their disk (100 GB at 256 px).
 fun readyShards (dir : String) =
-  V.filter
-    (\name ->
-      exists "${dir}/${Captions.tokensName name}" and exists "${dir}/${Captions.latentsName name}")
-    (Captions.shardFiles dir)
+  let suffix = ".latents.safetensors" in
+  tryReadDir dir
+  |> V.map (\p -> Path.fileName p)
+  |> V.filter (\name -> S.startsWith "shard-" name and S.endsWith suffix name)
+  |> V.map (\name -> "${S.take name (S.byteLength name - S.byteLength suffix)}.safetensors")
+  |> V.filter (\name -> exists "${dir}/${Captions.tokensName name}")
+  |> Sort.sort
 
 -- One chunk: the shards `names` of `dir`, concatenated, on `device`.
 fun loadChunk (dir : String) (names : [String]) (device : Device) =

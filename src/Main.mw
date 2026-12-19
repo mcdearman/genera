@@ -40,6 +40,9 @@ mod Server
 mod Captions
 mod TextEncoder
 mod Latents
+mod LatentDit
+mod LatentFlow
+mod TrainT2I
 
 use Std.Exn (toResult)
 use Std.Collections.Vector as V
@@ -56,6 +59,7 @@ use Genera.EditTasks as EditTasks
 use Genera.Captions as Captions
 use Genera.TextEncoder as TextEncoder
 use Genera.Latents as Latents
+use Genera.TrainT2I as TrainT2I
 use Std.Time as Time
 
 def usage =
@@ -82,6 +86,9 @@ fun command (args : [String]) =
   | "captions" -> Captions.collect (V.getOr "" args 1)
   | "tokenize" -> Captions.tokenize (V.drop args 1)
   | "latents" -> Latents.command (V.drop args 1)
+  | "train-t2i" -> TrainT2I.train (V.getOr "" args 1)
+  | "t2i" -> TrainT2I.command (V.drop args 1)
+  | "t2i-params" -> TrainT2I.paramsCommand (V.drop args 1)
   | "text-model" -> TextEncoder.randomCommand (V.drop args 1)
   | "text-check" -> TextEncoder.checkCommand (V.drop args 1)
   | "tokens" ->

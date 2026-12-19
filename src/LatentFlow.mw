@@ -1,0 +1,138 @@
+-- LatentFlow: rectified flow in the VAE's latent space, for `LatentDit`.
+--
+--   z_t = t x + (1 - t) e,    t in [0, 1], e ~ N(0, I)
+--
+-- t = 0 is noise and t = 1 the latent, as in `Flow`. Here the network
+-- predicts the velocity v = x - e directly (SD3, FLUX). `Flow` predicts the
+-- clean image instead, following JiT, whose argument is about pixels: a
+-- 16 x 16 x 3 pixel patch is a 768-dimensional token, far more than the
+-- data's intrinsic dimension, and a network predicting noise or velocity
+-- there must carry all of it. A 2 x 2 patch of a 16-channel latent is 64
+-- numbers, well below the model's width of 768, so that problem does not
+-- arise, and v-prediction is the standard choice in latent space.
+--
+-- Training times are logit-normal, t = sigmoid(m + s n) (SD3: m = 0, s = 1),
+-- then shifted toward noise by `shift` (SD3's resolution shift, sigma' =
+-- shift sigma / (1 + (shift - 1) sigma) for the noise level sigma = 1 - t).
+-- SD3 trains its base resolution, 256 px, with shift 1; a larger image has
+-- more redundant tokens and wants more noise, about sqrt(tokens / 256), so 2
+-- at 512 px. Sampling steps through the same shifted times.
+--
+-- A tenth of the captions are dropped in training (all their tokens masked
+-- out, and the pooled text zero), for classifier-free guidance.
+
+use Std.Collections.Vector as V
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Nn as Nn
+use Genera.LatentDit as LatentDit
+use Genera.Fields as J
+
+fun settingsOf json =
+  {
+    timeMean = J.floatOr 0.0 "time_mean" json,
+    timeStd = J.floatOr 1.0 "time_std" json,
+    shift = J.floatOr 1.0 "shift" json,
+    captionDrop = J.floatOr 0.1 "caption_drop" json,
+    steps = J.intOr 30 "steps" json,
+    guidance = J.floatOr 4.0 "guidance" json,
+    heun = J.textOr "euler" "sampler" json == "heun"
+  }
+
+-- Times moved toward noise by `shift`: 1 - shift (1 - t) / (1 + (shift - 1)(1 - t)).
+fun shiftTimes (shift : Float) (t : Tensor) =
+  if shift == 1.0 then t
+  else
+    let sigma = T.addScalar 1.0 (T.neg t) in
+    T.addScalar 1.0 (T.neg (T.div (T.mulScalar shift sigma) (T.addScalar 1.0 (T.mulScalar (shift - 1.0) sigma))))
+
+fun shiftTime (shift : Float) (t : Float) =
+  let sigma = 1.0 - t in
+  1.0 - shift * sigma / (1.0 + (shift - 1.0) * sigma)
+
+fun perSample (t : Tensor) = T.reshape [T.size t 0, 1, 1, 1] t
+
+-- `mask` (batch, tokens) with each caption dropped, all its tokens false,
+-- with probability `captionDrop`.
+fun dropCaptions flow (mask : Tensor) =
+  let batch = T.size mask 0 in
+  let keep = T.addScalar 1.0 (T.neg (Nn.bernoulliOn (T.device mask) batch flow.captionDrop)) in
+  T.gtScalar 0.5 (T.mul (T.cast Dtype.Float32 mask) (T.unsqueeze 1 keep))
+
+-- The training loss of latents `x` with their captions' states and masks.
+fun loss flow model (x : Tensor) (text : Tensor) (mask : Tensor) =
+  let device = model.device in
+  let batch = T.size x 0 in
+  let noise = T.randnOn device (T.shape x) in
+  let t = shiftTimes flow.shift (T.sigmoid (T.addScalar flow.timeMean (T.mulScalar flow.timeStd (T.randnOn device [batch])))) in
+  let z = T.add (T.mul (perSample t) x) (T.mul (perSample (T.addScalar 1.0 (T.neg t))) noise) in
+  T.mseLoss (LatentDit.forward model z t text mask) (T.sub x noise)
+
+-- The guided velocity: conditional and unconditional (no caption) in one
+-- batch, the unconditional pushed `guidance` times toward the conditional.
+fun guided flow model (z : Tensor) (time : Float) (text : Tensor) (mask : Tensor) =
+  let batch = T.size z 0 in
+  let t = T.to model.device (T.full [batch] time) in
+  if flow.guidance == 1.0 then LatentDit.forward model z t text mask
+  else
+    let none = T.ltScalar (0.0 - 1.0) (T.cast Dtype.Float32 mask) in
+    let both =
+      LatentDit.forward model (T.cat 0 [z, z]) (T.cat 0 [t, t]) (T.cat 0 [text, text]) (T.cat 0 [mask, none])
+    in
+    let cond = T.narrow 0 0 batch both in
+    let uncond = T.narrow 0 batch batch both in
+    T.add uncond (T.mulScalar flow.guidance (T.sub cond uncond))
+
+-- Latents (batch, channels, size, size) for captions' text states and masks,
+-- from noise at t = 0 to t = 1 over `steps` shifted times, by Euler's method
+-- (or Heun's, with `sampler: "heun"`, and a last Euler step).
+fun sample flow model (text : Tensor) (mask : Tensor) =
+  T.noGrad (\() ->
+    let c = model.config in
+    let batch = T.size text 0 in
+    let times = V.map (\i -> shiftTime flow.shift (toFloat i / toFloat flow.steps)) (V.range 0 (flow.steps + 1)) in
+    let start = T.randnOn model.device [batch, c.channels, c.latentSize, c.latentSize] in
+    let step =
+      \z i ->
+        T.scope (\() ->
+          let t0 = V.getOr 0.0 times i in
+          let t1 = V.getOr 1.0 times (i + 1) in
+          let v0 = guided flow model z t0 text mask in
+          let euler = T.add z (T.mulScalar (t1 - t0) v0) in
+          if not flow.heun or i == flow.steps - 1 then T.keep euler
+          else
+            let v1 = guided flow model euler t1 text mask in
+            T.keep (T.add z (T.mulScalar ((t1 - t0) / 2.0) (T.add v0 v1))))
+    in V.foldl step start (V.range 0 flow.steps))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+fun torch body = toResult (\() -> T.run (\() -> T.scope body))
+
+@test fun shiftingMovesTimesTowardNoise () =
+  let got =
+    torch (\() ->
+      let t = T.fromFloats [3] [0.0, 0.5, 1.0] in
+      (T.toFloats (shiftTimes 1.0 t), T.allclose 0.00001 (shiftTimes 3.0 t) (T.fromFloats [3] [0.0, 0.25, 1.0]), shiftTime 3.0 0.5))
+  in assertEq got (Ok ([0.0, 0.5, 1.0], True, 0.25)) "shift 1 leaves times, shift 3 takes t = 0.5 to 0.25"
+
+fun tiny () =
+  LatentDit.configOf (J.parse "{\"latent_size\": 4, \"channels\": 4, \"patch\": 2, \"dim\": 32, \"depth\": 1, \"heads\": 2}") 8
+
+@test fun lossAndSamples () =
+  let got =
+    torch (\() ->
+      let model = LatentDit.create (tiny ()) Device.Cpu in
+      let flow = { (settingsOf (J.parse "{}")) | steps = 3 } in
+      let text = T.randn [2, 3, 8] in
+      let mask = T.gtScalar 0.5 (T.ones [2, 3]) in
+      let l = loss flow model (T.randn [2, 4, 4, 4]) text (dropCaptions flow mask) in
+      let _ = T.backward l in
+      let latents = sample flow model text mask in
+      let dropped = dropCaptions { flow | captionDrop = 1.0 } mask in
+      (T.item l > 0.0, match T.grad model.outW with | Just g -> T.item (T.sum (T.abs g)) > 0.0 | None -> False,
+       T.shape latents, T.requiresGrad latents, T.item (T.sum (T.cast Dtype.Float32 dropped))))
+  in assertEq got (Ok (True, True, [2, 4, 4, 4], False, 0.0)) "a loss with a gradient, latents without, and dropping drops"
