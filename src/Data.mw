@@ -79,23 +79,35 @@ fun load (dir : String) (resolution : Int) (device : Device) =
 -- flips), so a seed picks the same batches it did when the images were held
 -- as floats.
 fun batch ds (size : Int) (flip : Bool) (device : Device) =
-  let dataDevice = T.device ds.images in
-  let index = Nn.randIntsOn dataDevice size ds.count in
-  let bytes = T.to device (T.indexSelect 0 index ds.images) in
-  let labels = T.to device (T.indexSelect 0 index ds.labels) in
-  if not flip then (floatImages bytes, labels)
-  else
-    let mirrored = T.indexSelect 3 (T.to device ds.reversed) bytes in
-    let m = T.reshape [size, 1, 1, 1] (T.gtScalar 0.5 (Nn.bernoulliOn device size 0.5)) in
-    (floatImages (T.selectWhere m mirrored bytes), labels)
+  let index = Nn.randIntsOn (T.device ds.images) size ds.count in
+  let flips = if flip then Just (Nn.bernoulliOn device size 0.5) else None in
+  batchOf ds index flips device
+
+-- The images at `index` (an `Int64` tensor) as float [-1, 1], and their
+-- labels, on `device`; with `flips`, a float 0/1 per image, those at 1 are
+-- mirrored.
+fun batchOf ds (index : Tensor) (flips : Maybe Tensor) (device : Device) =
+  let at = T.to (T.device ds.images) index in
+  let bytes = T.to device (T.indexSelect 0 at ds.images) in
+  let labels = T.to device (T.indexSelect 0 at ds.labels) in
+  match flips with
+  | None -> (floatImages bytes, labels)
+  | Just f ->
+      let mirrored = T.indexSelect 3 (T.to device ds.reversed) bytes in
+      let m = T.reshape [T.size index 0, 1, 1, 1] (T.gtScalar 0.5 (T.to device f)) in
+      (floatImages (T.selectWhere m mirrored bytes), labels)
 
 -- --- tests -------------------------------------------------------------------
 
 use Std.Test (assertEq, assertTrue)
 use Std.Exn (toResult)
 
--- Collected images (N, H, W, 3) of random bytes.
-fun randomBytes (shape : [Int]) = T.cast Dtype.UInt8 (T.floor (T.mulScalar 256.0 (T.rand shape)))
+-- Collected images (N, H, W, 3) of scattered bytes, the same every time: no
+-- test here draws from libtorch's generator, which tests running beside it
+-- share.
+fun randomBytes (shape : [Int]) =
+  let n = V.foldl (\a d -> a * d) 1 shape in
+  T.cast Dtype.UInt8 (T.fromInts shape (V.map (\i -> (i * 7919 + (i / 13) * 31) % 256) (V.range 0 n)))
 
 -- How the images were loaded when they were held as floats.
 fun floatPath (from : Int) (to : Int) (images : Tensor) =
@@ -113,7 +125,6 @@ fun worst (a : Tensor) (b : Tensor) = T.item (T.amax (T.abs (T.sub a b)))
     toResult (\() ->
       T.run (\() ->
         T.scope (\() ->
-          let _ = T.manualSeed 3 in
           let collected = randomBytes [5, 16, 16, 3] in
           let same = atResolution 16 16 collected in
           let shrunk = atResolution 16 4 collected in
@@ -128,11 +139,12 @@ fun worst (a : Tensor) (b : Tensor) = T.item (T.amax (T.abs (T.sub a b)))
   in assertEq got (Ok (Dtype.UInt8, [5, 3, 4, 4], 0.0, True, True)) "equal at the collected size, within rounding below it"
 
 @test fun batchesAreTheOnesTheFloatImagesGave () =
+  -- Fixed indices and flips, not libtorch's generator, which tests running
+  -- beside this one share.
   let got =
     toResult (\() ->
       T.run (\() ->
         T.scope (\() ->
-          let _ = T.manualSeed 5 in
           let collected = randomBytes [7, 8, 8, 3] in
           let floats = floatPath 8 8 collected in
           let ds = {
@@ -142,20 +154,26 @@ fun worst (a : Tensor) (b : Tensor) = T.item (T.amax (T.abs (T.sub a b)))
             reversed = T.fromInts [8] (V.reverse (V.range 0 8))
           }
           in
+          let index = T.fromInts [6] [3, 0, 6, 3, 5, 1] in
+          let flips = T.fromFloats [6] [1.0, 0.0, 0.0, 1.0, 1.0, 0.0] in
           -- The float-held batch, as `batch` made it then.
-          let old =
-            \(size : Int) ->
-              let index = Nn.randIntsOn Device.Cpu size 7 in
-              let images = T.indexSelect 0 index floats in
-              let mirrored = T.indexSelect 3 ds.reversed images in
-              let m = T.reshape [size, 1, 1, 1] (Nn.bernoulliOn Device.Cpu size 0.5) in
-              (T.add (T.mul m mirrored) (T.mul (T.addScalar 1.0 (T.neg m)) images), T.indexSelect 0 index ds.labels)
-          in
-          let _ = T.manualSeed 11 in
-          let (a, al) = old 16 in
-          let _ = T.manualSeed 11 in
-          let (b, bl) = batch ds 16 True Device.Cpu in
-          let _ = T.manualSeed 11 in
-          let (c, _) = batch ds 16 False Device.Cpu in
-          (T.dtype b, worst a b, T.toInts al == T.toInts bl, T.item (T.amax c) <= 1.0 and T.item (T.amin c) >= 0.0 - 1.0))))
-  in assertEq got (Ok (Dtype.Float32, 0.0, True, True)) "the same images, flips and labels from the same seed"
+          let images = T.indexSelect 0 index floats in
+          let mirrored = T.indexSelect 3 ds.reversed images in
+          let m = T.reshape [6, 1, 1, 1] flips in
+          let old = T.add (T.mul m mirrored) (T.mul (T.addScalar 1.0 (T.neg m)) images) in
+          let (b, bl) = batchOf ds index (Just flips) Device.Cpu in
+          let (c, _) = batchOf ds index None Device.Cpu in
+          let (d, _) = batch ds 5 True Device.Cpu in
+          (
+            T.dtype b,
+            worst old b,
+            worst images c,
+            T.toInts bl,
+            T.shape d,
+            T.item (T.amax d) <= 1.0 and T.item (T.amin d) >= 0.0 - 1.0
+          ))))
+  in
+  assertEq
+    got
+    (Ok (Dtype.Float32, 0.0, 0.0, [3, 0, 6, 3, 5, 1], [5, 3, 8, 8], True))
+    "the same images, flips and labels as the float path"

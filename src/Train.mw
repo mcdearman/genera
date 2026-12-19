@@ -337,23 +337,25 @@ use Std.Exn (toResult)
     "the step, the metadata, both sets of weights, and no leftover files"
 
 @test fun inBf16TheLossAndGradientsAreFloat32 () =
-  -- The same batch, noise and times in both precisions: the loss is reduced
-  -- in float32 either way and the two agree to bfloat16's precision; the
-  -- weights' gradients are float32.
+  -- The same noisy images, times and classes in both precisions (made here,
+  -- not drawn from libtorch's generator, which tests running beside this one
+  -- share): the loss is reduced in float32 either way and the two agree to
+  -- bfloat16's precision; the weights' gradients are float32.
   let got =
     toResult (\() ->
       T.run (\() ->
         T.scope (\() ->
           let config = Dit.configOf (J.parse "{\"image_size\": 8, \"patch\": 4, \"dim\": 32, \"depth\": 2, \"heads\": 2, \"classes\": 3}") in
-          let _ = T.manualSeed 7 in
           let model = Dit.create config Device.Cpu in
           let _ = V.forEach (\(_, p) -> T.addInPlace 0.05 (T.randn (T.shape p)) p) (Dit.parameters model) in
           let flow = Flow.settingsOf (J.parse "{}") in
-          let images = T.mulScalar 0.5 (T.randn [4, 3, 8, 8]) in
-          let labels = T.fromInts [4] [0, 1, 2, 0] in
+          let wave = \(phase : Float) -> T.sin (T.addScalar phase (T.mulScalar 0.37 (T.reshape [4, 3, 8, 8] (T.cast Dtype.Float32 (T.arange 0 768))))) in
+          let z = wave 0.0 in
+          let target = wave 1.0 in
+          let t = T.fromFloats [4] [0.1, 0.4, 0.7, 0.9] in
+          let labels = T.fromInts [4] [0, 1, 2, 3] in
           let lossIn = \(precision : String) ->
-            let _ = T.manualSeed 9 in
-            inPrecision precision Device.Cpu (\() -> Flow.loss flow model images labels)
+            inPrecision precision Device.Cpu (\() -> T.mseLoss (Flow.velocity flow model z t labels) target)
           in
           let full = lossIn "fp32" in
           let half = lossIn "bf16" in
