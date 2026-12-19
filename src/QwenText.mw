@@ -94,6 +94,20 @@ fun prefixOf source =
   else if Hub.has source "model.language_model.embed_tokens.weight" then "model.language_model."
   else raise "qwen text: ${source.dir} has neither model.embed_tokens.weight nor model.language_model.embed_tokens.weight"
 
+-- Every weight `load` reads, without the prefix.
+fun weightNames config =
+  let layer =
+    \i ->
+      V.map
+        (\n -> "layers.${i}.${n}")
+        [
+          "input_layernorm.weight", "self_attn.q_proj.weight", "self_attn.q_proj.bias", "self_attn.k_proj.weight",
+          "self_attn.k_proj.bias", "self_attn.v_proj.weight", "self_attn.v_proj.bias", "self_attn.o_proj.weight",
+          "post_attention_layernorm.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"
+        ]
+  in
+  V.concat [["embed_tokens.weight"], V.concatMap layer (V.range 0 config.layers), ["norm.weight"]]
+
 -- The text encoder in the component directory `dir` (Qwen-Image's
 -- `text_encoder/`), its weights in `dtype` on `device`. The tensors belong to
 -- the caller's scope.
