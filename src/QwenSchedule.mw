@@ -46,7 +46,9 @@ fun sigmas settings (steps : Int) (tokens : Int) =
   let even = V.map (\i -> 1.0 - toFloat i * (1.0 - 1.0 / toFloat steps) / toFloat (max 1 (steps - 1))) (V.range 0 steps) in
   let shifted = V.map (\s -> e / (e + (1.0 / s - 1.0))) even in
   let stretched =
-    if settings.terminal > 0.0 then
+    -- One step ends where it starts (sigma 1), so there is nothing to
+    -- stretch: diffusers' formula would divide 0 by 0 there.
+    if settings.terminal > 0.0 and steps > 1 then
       let last = 1.0 - V.getOr 0.0 shifted (steps - 1) in
       let scale = last / (1.0 - settings.terminal) in
       V.map (\s -> 1.0 - (1.0 - s) / scale) shifted
