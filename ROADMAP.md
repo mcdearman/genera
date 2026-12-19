@@ -16,6 +16,18 @@ A pixel-space diffusion transformer, class-conditional, trained on up to about
 - [ ] Measure: FID against held-out Open Images photos per resolution
 - [ ] `dit-b-128` once MeadowTorch has bf16 autocast and TF32
 
+## Open weights (alongside the stages)
+
+Frontier quality needs far more compute and data than a single-GPU budget
+buys, so Genera also builds on open-weights models, ported to Meadow and
+checked against their reference implementations:
+
+- [x] Qwen-Image (20B, Apache 2.0) text-to-image: `generate`
+- [ ] Qwen-Image-Edit (Apache 2.0): instruction editing, the source image's
+      latents as extra tokens (stage 4 below, without training from scratch)
+- [ ] LoRA fine-tuning of Qwen-Image in Meadow, within the GPU budget
+- [ ] 3D from open weights: TRELLIS (MIT) image-to-3D
+
 ## 2. Images from text
 
 Replace the class table with a text encoder, using the same conditioning path.

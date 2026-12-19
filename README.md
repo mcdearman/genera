@@ -28,6 +28,32 @@ generators share, at a size one GPU trains:
 `src/Dit.mw` is the network, `src/Flow.mw` the objective and sampler,
 `src/Train.mw` the training loop.
 
+## Open weights: Qwen-Image
+
+Genera also runs [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image)
+(Apache 2.0, ungated), a 20B text-to-image model, through its own Meadow
+ports of each part. Each part matches diffusers and transformers on tiny
+random-weight models (`tools/parity/`), and the whole pipeline matches
+diffusers' `QwenImagePipeline` to within 1/255 from the same seed:
+
+| file                  | what it is                                                        |
+| --------------------- | ----------------------------------------------------------------- |
+| `src/Bpe.mw`          | Qwen2's byte-level BPE tokenizer (`src/Unicode.mw`: its tables)    |
+| `src/QwenText.mw`     | Qwen2.5-VL's language model as the text encoder, with the prompt template |
+| `src/QwenDit.mw`      | the 20B MMDiT: 60 dual-stream blocks, 3-axis rotary positions      |
+| `src/QwenVae.mw`      | the 16-channel VAE (Wan-style causal 3D convs, run on one frame)   |
+| `src/QwenSchedule.mw` | the shifted flow-matching schedule, latent packing, true CFG       |
+| `src/QwenImage.mw`    | the pipeline and the `generate` command                            |
+| `src/Hub.mw`          | Hugging Face checkpoint layouts (sharded safetensors with an index) |
+
+```sh
+meadow run . -- generate /path/to/Qwen-Image out.png "a red fox in the snow" size=1024 steps=30 cfg=4.0 seed=1
+```
+
+On an A100-80GB in bf16, a 1024 px image takes about 43 s for 30 steps with
+guidance, plus about 35 s to load the 58 GB of weights. The networks are
+loaded one at a time, so they never share the GPU.
+
 ## The dataset
 
 `collect` builds it from [Open Images V7](https://storage.googleapis.com/openimages/web/index.html):
