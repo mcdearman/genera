@@ -18,7 +18,11 @@
 --   time, height and width positions. For text alone all three positions are
 --   the token's index, so every section turns by the same position and it is
 --   ordinary 1-D rope (checked against the reference in
---   `tools/parity/qwen_text.py`);
+--   `tools/parity/qwen_text.py`). With an image (`forwardWithImage`), its
+--   tokens get 3-D positions, as `get_rope_index` gives them: the run of
+--   image tokens starting at index s, a (rows x columns) grid of merged
+--   patches, sits at (s, s + row, s + column), and the text after it resumes
+--   at s + max(rows, columns);
 -- - a SwiGLU MLP, `down(silu(gate x) * up x)`, with no biases.
 --
 -- Weights are read with `Hub` under the published checkpoint's names
@@ -61,10 +65,26 @@ fun configOf json =
       kvHeads = J.intOr heads "num_key_value_heads" text,
       headSize = J.intOr (dim / heads) "head_dim" text,
       eps = J.floatOr 0.000001 "rms_norm_eps" text,
-      theta = J.floatOr theta "rope_theta" text
+      theta = J.floatOr theta "rope_theta" text,
+      -- How many of a head's frequencies turn with time, height and width.
+      sections =
+        V.foldl
+          (\found key ->
+            match found with
+            | Just _ -> found
+            | None ->
+                match Json.get key text with
+                | Just params -> (match Json.get "mrope_section" params with | Just xs -> Just (J.ints xs) | None -> None)
+                | None -> None)
+          None
+          ["rope_scaling", "rope_parameters"]
+        |> (\found -> match found with | Just xs -> xs | None -> [16, 24, 24]),
+      imageToken = J.intOr 151655 "image_token_id" json
     }
   in
-  if config.heads % config.kvHeads != 0 then
+  if V.length config.sections != 3 or V.sum config.sections * 2 != config.headSize then
+    raise "qwen text: mrope sections ${config.sections} do not cover half the head size ${config.headSize}"
+  else if config.heads % config.kvHeads != 0 then
     raise "qwen text: ${config.heads} query heads do not share ${config.kvHeads} KV heads evenly"
   else config
 
@@ -143,6 +163,54 @@ fun rotary model (tokens : Int) =
   let place = \t -> T.cast model.dtype (T.to model.device t) in
   (place (T.cos both), place (T.sin both))
 
+-- The rotary cosines and sines (tokens, headSize) of tokens at 3-D
+-- `positions` (time, height, width): frequency i turns by the position its
+-- section names (the first `sections[0]` frequencies time, the next height,
+-- the rest width), as Qwen2.5-VL's multimodal rope does.
+fun rotaryAt model (positions : [(Int, Int, Int)]) =
+  let c = model.config in
+  let half = c.headSize / 2 in
+  let inverse =
+    T.fromFloats [1, half] (V.map (\i -> 1.0 / F.pow c.theta (toFloat (2 * i) / toFloat c.headSize)) (V.range 0 half))
+  in
+  let tokens = V.length positions in
+  -- Positions times frequencies in float32, as the reference does, per axis;
+  -- then each section's frequencies from its axis.
+  let axis =
+    \pick -> T.mul (T.fromFloats [tokens, 1] (V.map (\p -> toFloat (pick p)) positions)) inverse
+  in
+  let byAxis = [axis (\(t, _, _) -> t), axis (\(_, h, _) -> h), axis (\(_, _, w) -> w)] in
+  let first = V.getOr 0 c.sections 0 in
+  let second = V.getOr 0 c.sections 1 in
+  let angles =
+    T.cat 1 [
+      T.narrow 1 0 first (V.getOr (T.zeros [1]) byAxis 0),
+      T.narrow 1 first second (V.getOr (T.zeros [1]) byAxis 1),
+      T.narrow 1 (first + second) (half - first - second) (V.getOr (T.zeros [1]) byAxis 2)
+    ]
+  in
+  let both = T.cat 1 [angles, angles] in
+  let place = \t -> T.cast model.dtype (T.to model.device t) in
+  (place (T.cos both), place (T.sin both))
+
+-- The 3-D positions of `count` tokens whose image tokens are the run of
+-- `rows * columns` starting at `start` (none if `rows` is 0): text at (i, i,
+-- i), the image's grid of merged patches at (start, start + row, start +
+-- column), and the text after it from start + max(rows, columns) on.
+fun imagePositions (count : Int) (start : Int) ((rows, columns) : (Int, Int)) =
+  let length = rows * columns in
+  let resume = start + max rows columns in
+  V.map
+    (\i ->
+      if i < start or length == 0 then (i, i, i)
+      else if i < start + length then
+        let k = i - start in
+        (start, start + k / columns, start + k % columns)
+      else
+        let j = resume + (i - start - length) in
+        (j, j, j))
+    (V.range 0 count)
+
 -- q * cos + rotate_half(q) * sin, for `t` (batch, heads, tokens, headSize).
 fun rotate (cos : Tensor) (sin : Tensor) (t : Tensor) =
   let half = T.size t 3 / 2 in
@@ -180,6 +248,35 @@ fun forward model (ids : Tensor) =
   let (cos, sin) = rotary model (T.size ids 1) in
   let x = T.embedding model.embed (T.to model.device ids) in
   rmsNorm model.config.eps model.norm (V.foldl (block model cos sin) x model.layers)
+
+-- The last hidden states (1, tokens, dim) of the token ids `ids` (one
+-- prompt) whose one run of image tokens (`config.imageToken`) stands for an
+-- image of `grid` = (rows, columns) merged patches with embeddings `image`
+-- (rows * columns, dim), the vision tower's output: those tokens' embeddings
+-- are replaced by the image's, in order, and they get 3-D positions
+-- (`imagePositions`), as Qwen2.5-VL's forward does with `pixel_values`.
+fun forwardWithImage model (ids : [Int]) (image : Tensor) (grid : (Int, Int)) =
+  let (rows, columns) = grid in
+  let count = V.length ids in
+  let imageToken = model.config.imageToken in
+  let start = V.length (V.takeWhile (\i -> i != imageToken) ids) in
+  let _ = if start == count then raise "qwen text: no image token ${imageToken} in the prompt" else () in
+  let length = V.length (V.filter (\i -> i == imageToken) ids) in
+  if length != rows * columns or T.size image 0 != length then
+    raise "qwen text: ${length} image tokens for an image of ${rows} x ${columns} = ${T.size image 0} embeddings"
+  else if V.any (\i -> V.getOr 0 ids i != imageToken) (V.range start (start + length)) then
+    raise "qwen text: the image tokens are not one run"
+  else
+    let (cos, sin) = rotaryAt model (imagePositions count start grid) in
+    let embedded = T.embedding model.embed (T.to model.device (T.fromInts [1, count] ids)) in
+    let x =
+      T.cat 1 [
+        T.narrow 1 0 start embedded,
+        T.unsqueeze 0 (T.cast model.dtype (T.to model.device image)),
+        T.narrow 1 (start + length) (count - start - length) embedded
+      ]
+    in
+    rmsNorm model.config.eps model.norm (V.foldl (block model cos sin) x model.layers)
 
 -- --- prompts -----------------------------------------------------------------
 
@@ -270,6 +367,26 @@ fun againstReference (dtype : Dtype) (expectedName : String) =
       -- the two.
       assertTrue (worst <= 0.02 * scale) "within 2% of the reference's bfloat16 run"
   | Err why -> assertEq why "" "the tiny model runs in bfloat16"
+
+-- With an image: the reference's hidden states for the vision fixture's ids
+-- and image embeddings, through the multimodal rope.
+@test fun matchesTheReferenceWithAnImage () =
+  let got =
+    torch (\() ->
+      let model = load "tests/fixtures/qwen_vision/model" Dtype.Float32 Device.Cpu in
+      let expected = Hub.open "tests/fixtures/qwen_vision" in
+      let ids = T.toInts (Hub.get expected Dtype.Int64 Device.Cpu "input_ids") in
+      let image = Hub.get expected Dtype.Float32 Device.Cpu "vision" in
+      let want = Hub.get expected Dtype.Float32 Device.Cpu "hidden" in
+      let positions = T.toInts (Hub.get expected Dtype.Int64 Device.Cpu "positions") in
+      let _ = Hub.close expected in
+      let ours = imagePositions (V.length ids) 8 (5, 6) in
+      let samePositions = V.concat [V.map (\(t, _, _) -> t) ours, V.map (\(_, h, _) -> h) ours, V.map (\(_, _, w) -> w) ours] == positions in
+      let got = T.noGrad (\() -> forwardWithImage model ids image (5, 6)) in
+      let (worst, scale) = errors got want in
+      let _ = println "with an image: max abs error ${worst}, max abs value ${scale}, relative ${worst / scale}" in
+      (samePositions, T.shape got, worst <= 0.00001 * scale))
+  in assertEq got (Ok (True, [1, 52, 112], True)) "get_rope_index's positions, and the hidden states to 1e-5"
 
 @test fun readsTheRealConfig () =
   if not (exists "/home/user/refs/qwen-image/text_encoder/config.json") then ()
