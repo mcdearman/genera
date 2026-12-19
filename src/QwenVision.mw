@@ -384,6 +384,22 @@ fun largest (t : Tensor) = T.item (T.amax (T.abs (T.cast Dtype.Float32 t)))
       (T.shape out, worst <= 0.00001 * scale))
   in assertEq got (Ok ([30, 112], True)) "transformers' tower output, to 1e-5 of its largest value"
 
+-- In bfloat16, as the GPU runs it: near the float32 reference.
+@test fun nearTransformersInBFloat16 () =
+  let got =
+    torch (\() ->
+      let model = load "${fixtures}/model" Dtype.BFloat16 Device.Cpu in
+      let expected = Hub.open fixtures in
+      let pixels = Hub.get expected Dtype.Float32 Device.Cpu "pixel_values" in
+      let want = Hub.get expected Dtype.Float32 Device.Cpu "vision" in
+      let _ = Hub.close expected in
+      let out = forward model pixels (10, 12) in
+      let worst = largest (T.sub (T.cast Dtype.Float32 out) want) in
+      let scale = largest want in
+      let _ = println "qwen vision, bfloat16: max abs error ${worst} against float32, relative ${worst / scale}" in
+      (T.dtype out, worst <= 0.03 * scale))
+  in assertEq got (Ok (Dtype.BFloat16, True)) "within 3% of the float32 reference"
+
 @test fun realWeightNamesExist () =
   let dir = "/home/user/refs/qwen-image-edit/text_encoder" in
   if not (isDir dir) then println "qwen vision: ${dir} is absent; skipping the weight-name check"
