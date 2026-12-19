@@ -299,6 +299,15 @@ fun edit (dir : String) (source : Tensor) (instruction : String) settings =
                   ]
                 in say "first step written to ${path}"
             in
+            -- With a dump, every step's latents too, for comparing whole
+            -- trajectories from the same starting noise.
+            let _ =
+              if settings.dump == "" then ()
+              else
+                let copy = \(x : Tensor) -> T.to Device.Cpu (T.cast Dtype.Float32 x) in
+                T.saveWeights "${dumpStem settings.dump}-step-${i}.safetensors" (
+                  if i == 0 then [("start", copy z), ("after", copy after)] else [("after", copy after)])
+            in
             T.keep after)
       in
       let final =
