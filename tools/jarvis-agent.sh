@@ -18,6 +18,8 @@
 #   collect <config> | train <config> | sample <args...>   (meadow run . -- ...)
 #   sh <shell command>                                     (in /home/genera)
 #   stop <id>                                              (kill a running job)
+#   now <shell command>     (runs at once, beside the running job: for looking
+#                            around while a long job runs)
 # Blank lines and lines starting with # are skipped. A job's id is never reused:
 # its exit code is kept in /home/jobs/<id>.exit and its output in
 # /home/logs/<id>.log.
@@ -73,6 +75,8 @@ status() {
     echo "\"head\": \"$(git -C /home/genera log --oneline -1 | sed 's/"/\\"/g')\","
     echo "\"running\": \"$(cat /home/jobs/running 2>/dev/null)\","
     echo "\"gpu\": \"$(nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null | tr '\n' ' ')\","
+    latest=$(ls -td /home/genera/data/*/tmp-* 2>/dev/null | head -1)
+    [ -n "$latest" ] && echo "\"collecting\": \"$latest: $(ls "$latest" | grep -c '\.jpg$') jpg, $(ls "$latest" | grep -c '\.rgb$') rgb\","
     echo "\"disk\": \"$(df -h /home | tail -1 | awk '{print $3 " used of " $2}')\","
     echo "\"done\": {"
     first=1
@@ -102,6 +106,13 @@ tick() {
   while read -r id cmd rest; do
     case "$id" in ''|'#'*) continue ;; esac
     [ -f "/home/jobs/$id.exit" ] && continue
+    if [ "$cmd" = now ]; then
+      note "now $id: $rest"
+      printf '%s\n' "$rest" > "/home/jobs/$id.cmd"
+      echo 0 > "/home/jobs/$id.exit"
+      tmux new-session -d -s "now-$id" "cd /home/genera && ( $rest ) > /home/logs/$id.log 2>&1"
+      continue
+    fi
     if [ "$cmd" = stop ]; then
       tmux kill-session -t "job-$rest" 2>/dev/null && note "stopped $rest"
       echo 143 > "/home/jobs/$rest.exit"
