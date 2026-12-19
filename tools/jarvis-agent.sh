@@ -94,42 +94,54 @@ pull() {
   cd /home/genera && git fetch -q origin "$branch" && git reset -q --hard FETCH_HEAD
 }
 
-# Start the next job if none is running.
+# Write a job's command to a script and start it in tmux session `session`,
+# its output in /home/logs/<id>.log; `finish` is run after it (or nothing).
+launch() {
+  local id=$1 session=$2 command=$3 finish=$4
+  printf '%s\n' "$command" > "/home/jobs/$id.cmd"
+  printf 'cd /home/genera\n%s\n' "$command" > "/home/jobs/$id.sh"
+  tmux new-session -d -s "$session" "bash /home/jobs/$id.sh > /home/logs/$id.log 2>&1; $finish"
+}
+
+# First every `stop` and `now` line not yet handled, wherever it stands; then
+# the next ordinary job, if none is running.
 tick() {
-  local running
+  local running id cmd rest
+  [ -f /home/genera/jarvis/jobs.txt ] || return 0
+  while read -r id cmd rest; do
+    case "$id" in ''|'#'*) continue ;; esac
+    [ -f "/home/jobs/$id.exit" ] && continue
+    case "$cmd" in
+      stop)
+        tmux kill-session -t "job-$rest" 2>/dev/null && note "stopped $rest"
+        echo 143 > "/home/jobs/$rest.exit"
+        echo 0 > "/home/jobs/$id.exit"
+        ;;
+      now)
+        note "now $id: $rest"
+        echo 0 > "/home/jobs/$id.exit"
+        launch "$id" "now-$id" "$rest" "true"
+        ;;
+    esac
+  done < /home/genera/jarvis/jobs.txt
   running=$(cat /home/jobs/running 2>/dev/null)
   if [ -n "$running" ] && ! tmux has-session -t "job-$running" 2>/dev/null; then
     rm -f /home/jobs/running
     running=""
   fi
-  [ -f /home/genera/jarvis/jobs.txt ] || return 0
+  [ -n "$running" ] && return 0
   while read -r id cmd rest; do
     case "$id" in ''|'#'*) continue ;; esac
     [ -f "/home/jobs/$id.exit" ] && continue
-    if [ "$cmd" = now ]; then
-      note "now $id: $rest"
-      printf '%s\n' "$rest" > "/home/jobs/$id.cmd"
-      echo 0 > "/home/jobs/$id.exit"
-      tmux new-session -d -s "now-$id" "cd /home/genera && ( $rest ) > /home/logs/$id.log 2>&1"
-      continue
-    fi
-    if [ "$cmd" = stop ]; then
-      tmux kill-session -t "job-$rest" 2>/dev/null && note "stopped $rest"
-      echo 143 > "/home/jobs/$rest.exit"
-      echo 0 > "/home/jobs/$id.exit"
-      continue
-    fi
-    [ "$id" = "$running" ] && return 0
-    [ -n "$running" ] && return 0
+    case "$cmd" in stop|now) continue ;; esac
     local line
     case "$cmd" in
       sh) line="$rest" ;;
       *) line="meadow run . -- $cmd $rest" ;;
     esac
     note "start $id: $line"
-    printf '%s\n' "$line" > "/home/jobs/$id.cmd"
     echo "$id" > /home/jobs/running
-    tmux new-session -d -s "job-$id" "cd /home/genera && ( $line ) > /home/logs/$id.log 2>&1; echo \$? > /home/jobs/$id.exit"
+    launch "$id" "job-$id" "$line" "echo \$? > /home/jobs/$id.exit"
     return 0
   done < /home/genera/jarvis/jobs.txt
 }
@@ -138,8 +150,14 @@ pull
 mkdir -p /home/genera/runs
 serve
 until setup; do note "setup: retrying in 5 minutes"; sleep 300; done
+self=$(sha1sum "$0" | cut -d' ' -f1)
 while true; do
   pull || note "pull failed"
+  # A new version of this script takes over at once; jobs run on in tmux.
+  if [ "$(sha1sum "$0" | cut -d' ' -f1)" != "$self" ]; then
+    note "agent changed: restarting"
+    exec bash "$0" "$branch" "$token" "$port"
+  fi
   serve
   tick
   status
