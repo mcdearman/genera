@@ -54,6 +54,23 @@ On an A100-80GB in bf16, a 1024 px image takes about 43 s for 30 steps with
 guidance, plus about 35 s to load the 58 GB of weights. The networks are
 loaded one at a time, so they never share the GPU.
 
+[Qwen-Image-Edit](https://huggingface.co/Qwen/Qwen-Image-Edit) (Apache 2.0,
+ungated), the instruction editor built on it, runs the same way, matching
+diffusers' `QwenImageEditPipeline` to within 1/255 on a tiny random model
+(`tools/parity/qwen_edit_pipeline.py`). The source image goes in twice:
+through Qwen2.5-VL's vision tower into the prompt, and as VAE latents after
+the noise tokens.
+
+| file                  | what it is                                                        |
+| --------------------- | ----------------------------------------------------------------- |
+| `src/QwenVision.mw`   | Qwen2.5-VL's vision tower (window attention, 2-D rope, merger) and image processor |
+| `src/Resample.mw`     | Pillow's bicubic and Lanczos resize, to the bit                   |
+| `src/QwenEdit.mw`     | the edit pipeline and the `edit` command                          |
+
+```sh
+meadow run . -- edit /path/to/Qwen-Image-Edit source.png out.png "make the sky purple" steps=50 cfg=4.0 seed=1
+```
+
 ## The dataset
 
 `collect` builds it from [Open Images V7](https://storage.googleapis.com/openimages/web/index.html):

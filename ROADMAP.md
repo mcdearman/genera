@@ -23,8 +23,9 @@ buys, so Genera also builds on open-weights models, ported to Meadow and
 checked against their reference implementations:
 
 - [x] Qwen-Image (20B, Apache 2.0) text-to-image: `generate`
-- [ ] Qwen-Image-Edit (Apache 2.0): instruction editing, the source image's
-      latents as extra tokens (stage 4 below, without training from scratch)
+- [x] Qwen-Image-Edit (Apache 2.0): instruction editing, the source image's
+      latents as extra tokens (stage 4 below, without training from scratch):
+      `edit`, matching diffusers on tiny models; not yet run on real weights
 - [ ] LoRA fine-tuning of Qwen-Image in Meadow, within the GPU budget
 - [ ] 3D from open weights: TRELLIS (MIT) image-to-3D
 
