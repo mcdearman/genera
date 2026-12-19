@@ -100,9 +100,15 @@ fun save (path : String) (metadata : [(String, String)]) (named : [(String, Tens
   in write path metadata entries
 
 -- The string metadata of a safetensors file.
+-- Only the file's start is read (`head -c`), not the whole file: a dataset of
+-- 100 MB shards re-read whole after every shard made collection quadratic.
 fun metadataOf (path : String) =
-  let bytes = ok (readBytes path) in
-  let size = toInt (bytesGetU64LE bytes 0) in
+  let start = "${path}.head" in
+  let _ = shell "head -c 16777216 ${quote path} > ${quote start}" in
+  let first = ok (readBytes start) in
+  let _ = removeFile start in
+  let size = toInt (bytesGetU64LE first 0) in
+  let bytes = if 8 + size <= bytesLength first then first else ok (readBytes path) in
   let header = Json.parse (bytesToString (bytesSlice bytes 8 (8 + size))) in
   match header with
   | Err why -> raise "safetensors: ${path}: ${why}"
