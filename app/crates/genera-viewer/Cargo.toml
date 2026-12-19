@@ -1,0 +1,11 @@
+[package]
+name = "genera-viewer"
+description = "Genera's viewer: what Genera made, drawn by Mira's renderer (an image on a card now; meshes and scenes later)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mira.workspace = true
+wgpu = "30.0.1"
+pollster = "0.3"

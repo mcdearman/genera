@@ -7,6 +7,7 @@
 #   tools/jarvis.sh get <path> [out]        fetch a file the instance serves (e.g. runs/x/metrics.jsonl)
 #   tools/jarvis.sh pull <run name>         copy runs/<run>/ back: metrics, config, samples (not checkpoints)
 #   tools/jarvis.sh url                     the instance's file server
+#   tools/jarvis.sh api                     the address Genera's app is given (docs/app.md)
 #   tools/jarvis.sh pause | resume | destroy
 #
 # How it works: `up` uploads a startup script to Jarvis Labs that clones this
@@ -128,6 +129,10 @@ case "$action" in
     tail -n 2 "$root/runs/$run/metrics.jsonl"
     ;;
   url) url ;;
+  api)
+    # Genera's server (`serve`, started by a job) behind the file server.
+    echo "$(url)/api"
+    ;;
   restart)
     # Upload the startup script again and pause and resume the instance, which
     # runs it: for changes to the bootstrap itself (the agent pulls the rest).
@@ -152,7 +157,7 @@ case "$action" in
     url
     ;;
   *)
-    sed -n '2,28p' "$0"
+    sed -n '2,29p' "$0"
     exit 1
     ;;
 esac

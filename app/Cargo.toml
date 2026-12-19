@@ -1,0 +1,34 @@
+# Genera's app: a desktop and Android client for Genera's generator.
+# See ../docs/app.md.
+[workspace]
+resolver = "2"
+members = ["crates/genera-client", "crates/genera-mock", "crates/genera-viewer", "crates/genera-app", "android"]
+default-members = ["crates/genera-client", "crates/genera-mock", "crates/genera-viewer", "crates/genera-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+genera-client = { path = "crates/genera-client" }
+genera-viewer = { path = "crates/genera-viewer" }
+genera-app = { path = "crates/genera-app" }
+# The user's own stack, from GitHub at revisions known to work together (Mira
+# pins the same Neo). To build against local clones instead, copy
+# .cargo/config.toml.example to .cargo/config.toml.
+neo = { git = "https://github.com/mcdearman/neo", rev = "d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc" }
+neo-desktop = { git = "https://github.com/mcdearman/neo", rev = "d16b04d67ad0d8ec57b462295a1bd7e1f7f6b7bc" }
+mira = { git = "https://github.com/mcdearman/mira", rev = "01d81a0ef8178a3e7a96b87a046a714724e30de1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.17"
+
+# As Mira does: a debug build keeps little debug information (the engine is
+# large), and dependencies are optimised so the renderer is usable in debug.
+[profile.dev]
+debug = "limited"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
