@@ -7,6 +7,8 @@
 --   meadow run . -- tokens <tokenizer dir> <text>             Qwen2 token ids of a text
 --   meadow run . -- edit-tasks <dataset dir> <out dir> <count> [seed]
 --                                                             synthetic edits with exact targets
+--   meadow run . -- generate <Qwen-Image dir> <out.png> <prompt> [key=value...]
+--   meadow run . -- edit <Qwen-Image-Edit dir> <source.png> <out.png> <instruction> [key=value...]
 
 mod Fields
 mod Nn
@@ -30,6 +32,7 @@ mod QwenVision
 mod QwenImage
 mod Rewards
 mod EditTasks
+mod QwenEdit
 
 use Std.Exn (toResult)
 use Std.Collections.Vector as V
@@ -38,12 +41,14 @@ use Genera.Collect as Collect
 use Genera.Train as Train
 use Genera.Data as Data
 use Genera.QwenImage as QwenImage
+use Genera.QwenEdit as QwenEdit
 use Genera.Bpe as Bpe
 use Genera.EditTasks as EditTasks
 use Std.Time as Time
 
 def usage =
   "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text> | edit-tasks <dataset dir> <out dir> <count> [seed] | generate <Qwen-Image dir> <out.png> <prompt> [key=value...]"
+  "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text> | generate <Qwen-Image dir> <out.png> <prompt> [key=value...] | edit <Qwen-Image-Edit dir> <source.png> <out.png> <instruction> [key=value...]"
 
 fun command (args : [String]) =
   match V.getOr "" args 0 with
@@ -60,6 +65,7 @@ fun command (args : [String]) =
         (Data.describe (V.getOr "" args 1)).classes
   | "generate" -> QwenImage.command (V.drop args 1)
   | "edit-tasks" -> EditTasks.command (V.drop args 1)
+  | "edit" -> QwenEdit.command (V.drop args 1)
   | "tokens" ->
       let (tok, loading) = Time.timed (\() -> Bpe.load (V.getOr "" args 1)) in
       let (ids, encoding) = Time.timed (\() -> Bpe.encode tok (V.getOr "" args 2)) in
