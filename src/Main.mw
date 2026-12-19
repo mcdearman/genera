@@ -53,8 +53,7 @@ use Genera.EditTasks as EditTasks
 use Std.Time as Time
 
 def usage =
-  "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text> | edit-tasks <dataset dir> <out dir> <count> [seed] | generate <Qwen-Image dir> <out.png> <prompt> [key=value...] | edit <Qwen-Image-Edit dir> <source.png> <out.png> <instruction> [key=value...] | serve <Qwen-Image dir> [port] [key=value...]"
-  "usage: meadow run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text> | generate <Qwen-Image dir> <out.png> <prompt> [key=value...]"
+  "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text> | edit-tasks <dataset dir> <out dir> <count> [seed] | generate <Qwen-Image dir> <out.png> <prompt> [key=value...] | edit <Qwen-Image-Edit dir> <source.png> <out.png> <instruction> [key=value...] | serve <Qwen-Image dir> [port] [key=value...] | rl <config.json>"
 
 fun command (args : [String]) =
   match V.getOr "" args 0 with
