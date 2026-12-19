@@ -17,6 +17,7 @@ mod Data
 mod Train
 mod Hub
 mod QwenSchedule
+mod QwenVae
 
 use Std.Exn (toResult)
 use Std.Collections.Vector as V
