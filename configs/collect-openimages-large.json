@@ -6,6 +6,7 @@
     "per_class": 1000,
     "shard_size": 2048,
     "parallel": 48,
-    "converters": 24
+    "converters": 24,
+    "shards_per_run": 8
   }
 }

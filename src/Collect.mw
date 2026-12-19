@@ -53,6 +53,11 @@ fun settingsOf json =
     converters = J.intOr 8 "converters" json,
     -- Only the first this many categories, for a small trial collection; 0 is all.
     limitClasses = J.intOr 0 "limit_classes" json,
+    -- Build at most this many shards, then stop (0: no limit). A long run
+    -- slows to a crawl after a dozen or more shards (memory builds up in the
+    -- process), so `tools/collect.sh` runs the collector in fresh processes
+    -- of a few shards each.
+    shardsPerRun = J.intOr 0 "shards_per_run" json,
     labels =
       if split == "train" then "${metadataUrl}/oidv7-train-annotations-human-imagelabels.csv"
       else if split == "validation" then "${metadataUrl}/oidv7-val-annotations-human-imagelabels.csv"
@@ -295,20 +300,20 @@ fun collect (configPath : String) =
   let chosen = selection meta in
   let shards = (V.length chosen + settings.shardSize - 1) / settings.shardSize in
   let _ = say "${V.length chosen} images chosen, in ${shards} shards of ${settings.shardSize}" in
+  let todo = V.filter (\i -> not (exists "${out}/${shardName i}")) (V.range 0 shards) in
+  let now = if settings.shardsPerRun > 0 then V.take todo settings.shardsPerRun else todo in
   let _ =
     V.forEach
       (\i ->
-        let path = "${out}/${shardName i}" in
-        if exists path then ()
-        else
-          let images = V.slice chosen (i * settings.shardSize) (min (V.length chosen) ((i + 1) * settings.shardSize)) in
-          let (n, ms) = Time.timed (\() -> buildShard settings out i images) in
-          let _ = say "shard ${i + 1}/${shards}: ${n} of ${V.length images} images in ${Time.formatNanos ms}" in
-          writeDataset settings out classes)
-      (V.range 0 shards)
+        let images = V.slice chosen (i * settings.shardSize) (min (V.length chosen) ((i + 1) * settings.shardSize)) in
+        let (n, ms) = Time.timed (\() -> buildShard settings out i images) in
+        let _ = say "shard ${i + 1}/${shards}: ${n} of ${V.length images} images in ${Time.formatNanos ms}" in
+        writeDataset settings out classes)
+      now
   in
   let _ = writeDataset settings out classes in
-  say "done: ${out}/dataset.json"
+  if V.length now < V.length todo then say "stopping after ${V.length now} shards; ${V.length todo - V.length now} to go"
+  else say "done: ${out}/dataset.json"
 
 -- --- tests -------------------------------------------------------------------
 
