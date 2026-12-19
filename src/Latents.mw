@@ -1,0 +1,355 @@
+-- Latents: the caption dataset's images through Qwen-Image's VAE, and the
+-- batches text-to-image training draws from them.
+--
+--   meadow run . -- latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n]
+--
+-- Each image shard (`Captions`) gets `shard-NNNNN.latents.safetensors`:
+-- `latents`, (n, 16, size / 8, size / 8) in bfloat16, the VAE posterior's
+-- mean normalized per channel as Qwen-Image's pipelines do (`QwenVae.encode`
+-- then `normalize`), so every channel has about unit variance; and, with
+-- `flips=1`, `flipped`, the same for the image mirrored left to right. At
+-- 256 px that is 32 KB an image, 64 KB with mirrors.
+--
+-- Mirrored latents are encoded rather than made by mirroring the latents,
+-- because the VAE's convolutions are not mirror-symmetric: the two differ.
+-- How much, the command prints for its first batch (`flip check`); if it is
+-- small, `flips=0` halves the encoding and the memory, and training mirrors
+-- latents itself.
+--
+-- For training, `load` reads every shard that has both latents and tokens,
+-- `chunk_shards` shards to a chunk (one tensor of each kind per chunk, so no
+-- single copy of the whole dataset is ever made twice), on the data device.
+-- `batch` draws images uniformly, mirrors half of them, and gives each a
+-- caption: a narrative (one of its own, at random, mirrored with the image)
+-- or, a `label_rate` of the time and for images with no narrative, its
+-- label caption.
+
+use Std.Exn (raise)
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Num.Float as F
+use Std.Time as Time
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Fields as J
+use Genera.Captions as Captions
+use Genera.QwenVae as QwenVae
+
+-- --- encoding ----------------------------------------------------------------
+
+-- Images (n, s, s, 3) as uint8, on any device, as the VAE takes them: (n, 3,
+-- s, s) in [-1, 1], in its dtype on its device, mirrored if `mirror`.
+fun pixels vae (mirror : Bool) (images : Tensor) =
+  let s = T.size images 2 in
+  let x =
+    images
+    |> T.to vae.device
+    |> T.cast Dtype.Float32
+    |> T.permute [0, 3, 1, 2]
+    |> T.mulScalar (1.0 / 127.5)
+    |> T.addScalar (0.0 - 1.0)
+  in
+  let m = if mirror then T.indexSelect 3 (T.to vae.device (T.fromInts [s] (V.reverse (V.range 0 s)))) x else x in
+  T.cast vae.dtype m
+
+-- The normalized latents of uint8 images, in bfloat16.
+fun latentsOf vae (mirror : Bool) (images : Tensor) =
+  T.noGrad (\() -> T.cast Dtype.BFloat16 (QwenVae.normalize vae (QwenVae.encode vae (pixels vae mirror images))))
+
+fun mirrorLatents (z : Tensor) =
+  let w = T.size z 3 in
+  T.indexSelect 3 (T.to (T.device z) (T.fromInts [w] (V.reverse (V.range 0 w)))) z
+
+fun rms (t : Tensor) = F.sqrt (T.item (T.mean (T.mul t t)))
+
+-- How far mirroring a latent is from encoding the mirrored image, relative to
+-- the latents' own size and to the distance between different images'.
+fun flipCheck vae (images : Tensor) =
+  T.scope (\() ->
+    let z = T.cast Dtype.Float32 (latentsOf vae False images) in
+    let zm = T.cast Dtype.Float32 (latentsOf vae True images) in
+    let n = T.size z 0 in
+    let gap = rms (T.sub (mirrorLatents z) zm) in
+    let between = if n > 1 then rms (T.sub (T.narrow 0 1 (n - 1) z) (T.narrow 0 0 (n - 1) z)) else 0.0 in
+    (gap / rms z, gap / (if between > 0.000001 then between else 0.000001)))
+
+-- Encode the shard at `path` into `out`, `batch` images at a time.
+fun encodeShard vae (path : String) (out : String) (batch : Int) (flips : Bool) =
+  T.scope (\() ->
+    let w = T.openWeights path in
+    let images = T.weight w "images" in
+    let _ = T.closeWeights w in
+    let n = T.size images 0 in
+    let starts = V.map (\k -> k * batch) (V.range 0 ((n + batch - 1) / batch)) in
+    let all =
+      \(mirror : Bool) ->
+        T.cat 0 (V.map (\k -> T.scope (\() -> T.keep (T.to Device.Cpu (latentsOf vae mirror (T.narrow 0 k (min batch (n - k)) images))))) starts)
+    in
+    let named = V.concat [[("latents", all False)], if flips then [("flipped", all True)] else []] in
+    T.saveWeights out named)
+
+fun option (options : [String]) (key : String) (fallback : String) = Captions.option options key fallback
+
+fun intOption (options : [String]) (key : String) (fallback : Int) =
+  match S.toInt (option options key (show fallback)) with
+  | Just n -> n
+  | None -> fallback
+
+fun command (args : [String]) =
+  let dir = V.getOr "" args 0 in
+  let vaeDir = V.getOr "" args 1 in
+  let options = V.drop args 2 in
+  let _ = if S.isEmpty dir or S.isEmpty vaeDir then raise "usage: latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n]" else () in
+  let batch = intOption options "batch" 32 in
+  let flips = intOption options "flips" 1 != 0 in
+  let pieces = S.split "/" (option options "part" "0/1") in
+  let (part, parts) =
+    match (S.toInt (V.getOr "" pieces 0), S.toInt (V.getOr "" pieces 1)) with
+    | (Just x, Just y) -> (x, y)
+    | _ -> (0, 1)
+  in
+  let shards = V.filter (\name -> exists "${dir}/${Captions.captionsName name}") (Captions.shardFiles dir) in
+  let mine = V.map snd (V.filter (\(i, _) -> i % parts == part) (V.zip (V.range 0 (V.length shards)) shards)) in
+  T.run (\() ->
+    T.scope (\() ->
+      let device = T.defaultDevice () in
+      let dtype = if device == Device.Cuda then Dtype.BFloat16 else Dtype.Float32 in
+      let vae = QwenVae.load vaeDir dtype device in
+      let todo = V.filter (\name -> not (exists "${dir}/${Captions.latentsName name}")) mine in
+      let _ =
+        match V.head todo with
+        | Just first ->
+            T.scope (\() ->
+              let w = T.openWeights "${dir}/${first}" in
+              let images = T.weight w "images" in
+              let _ = T.closeWeights w in
+              let (ofSize, ofDistance) = flipCheck vae (T.narrow 0 0 (min batch (T.size images 0)) images) in
+              println "latents: flip check: mirroring latents is off from encoding mirrored images by ${ofSize} of the latents' RMS, ${ofDistance} of the RMS distance between different images")
+        | None -> ()
+      in
+      V.forEach
+        (\name ->
+          let (_, ns) = Time.timed (\() -> encodeShard vae "${dir}/${name}" "${dir}/${Captions.latentsName name}" batch flips) in
+          println "latents: ${name} in ${Time.formatNanos ns}")
+        todo))
+
+-- --- training data -----------------------------------------------------------
+
+fun settingsOf json =
+  {
+    chunkShards = J.intOr 32 "chunk_shards" json,
+    labelRate = J.floatOr 0.2 "label_rate" json,
+    flip = J.boolOr True "flip" json
+  }
+
+-- The shards of `dir` ready for training: with captions, tokens and latents.
+fun readyShards (dir : String) =
+  V.filter
+    (\name ->
+      exists "${dir}/${Captions.tokensName name}" and exists "${dir}/${Captions.latentsName name}")
+    (Captions.shardFiles dir)
+
+-- One chunk: the shards `names` of `dir`, concatenated, on `device`.
+fun loadChunk (dir : String) (names : [String]) (device : Device) =
+  T.scope (\() ->
+    let parts =
+      V.map
+        (\name ->
+          T.scope (\() ->
+            let lw = T.openWeights "${dir}/${Captions.latentsName name}" in
+            let tw = T.openWeights "${dir}/${Captions.tokensName name}" in
+            let get = \w (key : String) -> T.keep (T.to device (T.storedWeight w key)) in
+            let hasFlipped = V.elem "flipped" (T.weightNames lw) in
+            let part =
+              {
+                latents = get lw "latents",
+                flipped = if hasFlipped then Just (get lw "flipped") else None,
+                labelIds = get tw "label_ids",
+                labelLen = get tw "label_len",
+                narrIds = get tw "narr_ids",
+                narrFlipped = get tw "narr_flipped",
+                narrLen = get tw "narr_len",
+                firsts = T.toInts (T.storedWeight tw "narr_first"),
+                narrCount = get tw "narr_count"
+              }
+            in
+            let _ = T.closeWeights lw in
+            let _ = T.closeWeights tw in
+            let _ =
+              if T.size part.latents 0 != T.size part.labelIds 0 then
+                raise "latents: ${name} has ${T.size part.latents 0} latents and ${T.size part.labelIds 0} captions"
+              else ()
+            in part))
+        names
+    in
+    -- Where each shard's narratives start in the chunk's table.
+    let offsets = fst (V.foldl (\(acc, at) p -> (V.pushBack acc at, at + T.size p.narrIds 0)) ([], 0) parts) in
+    let firsts =
+      V.concatMap (\(p, off) -> V.map (\f -> if f < 0 then 0 - 1 else f + off) p.firsts) (V.zip parts offsets)
+    in
+    let all = \pick -> T.keep (T.cat 0 (V.map pick parts)) in
+    let flipped = if V.all (\p -> match p.flipped with | Just _ -> True | None -> False) parts then
+                    Just (all (\p -> match p.flipped with | Just f -> f | None -> p.latents))
+                  else None
+    in
+    let latents = all (\p -> p.latents) in
+    {
+      count = T.size latents 0,
+      latents,
+      flipped,
+      labelIds = all (\p -> p.labelIds),
+      labelLen = all (\p -> p.labelLen),
+      narrIds = all (\p -> p.narrIds),
+      narrFlipped = all (\p -> p.narrFlipped),
+      narrLen = all (\p -> p.narrLen),
+      narrFirst = T.keep (T.to device (T.fromInts [V.length firsts] firsts)),
+      narrCount = all (\p -> p.narrCount)
+    })
+
+-- Every ready shard of `dir`, on `device`, in chunks.
+fun load (dir : String) settings (device : Device) =
+  let names = readyShards dir in
+  let _ = if V.isEmpty names then raise "latents: ${dir} has no shard with both tokens and latents yet (run tokenize and latents)" else () in
+  let groups = V.map (\k -> V.slice names (k * settings.chunkShards) (min (V.length names) ((k + 1) * settings.chunkShards))) (V.range 0 ((V.length names + settings.chunkShards - 1) / settings.chunkShards)) in
+  let chunks = V.map (\g -> loadChunk dir g device) groups in
+  let starts = fst (V.foldl (\(acc, at) c -> (V.pushBack acc at, at + c.count)) ([], 0) chunks) in
+  {
+    dir,
+    settings,
+    device,
+    chunks,
+    starts,
+    shards = V.length names,
+    count = V.foldl (\n c -> n + c.count) 0 chunks,
+    -- Each shard's table ends in an empty row.
+    narratives = V.foldl (\n c -> n + T.size c.narrIds 0) 0 chunks - V.length names,
+    maxTokens = match V.head chunks with | Just c -> T.size c.labelIds 1 | None -> 0,
+    encodedFlips = V.all (\c -> match c.flipped with | Just _ -> True | None -> False) chunks
+  }
+
+-- A float tensor of `n` uniform draws on `device`.
+fun uniform (device : Device) (n : Int) = T.to device (T.rand [n])
+
+-- The rows of `chunk` for the images `local` (an `Int64` tensor on its
+-- device): latents, caption ids and lengths.
+fun drawFrom ds chunk (local : Tensor) =
+  let device = ds.device in
+  let b = T.size local 0 in
+  let flip = if ds.settings.flip then T.ltScalar 0.5 (uniform device b) else T.ltScalar (0.0 - 1.0) (uniform device b) in
+  let lat = T.indexSelect 0 local chunk.latents in
+  let mirrored =
+    match chunk.flipped with
+    | Just f -> T.indexSelect 0 local f
+    | None -> mirrorLatents lat
+  in
+  let latents = T.selectWhere (T.reshape [b, 1, 1, 1] flip) mirrored lat in
+  let count = T.cast Dtype.Float32 (T.indexSelect 0 local chunk.narrCount) in
+  let first = T.cast Dtype.Float32 (T.indexSelect 0 local chunk.narrFirst) in
+  -- One of the image's narratives at random; images without one get row 0,
+  -- which is not used.
+  let row = T.cast Dtype.Int64 (T.relu (T.add first (T.floor (T.mul (uniform device b) count)))) in
+  let useNarrative = T.gtScalar 0.5 (T.mul (T.cast Dtype.Float32 (T.gtScalar 0.5 count)) (T.cast Dtype.Float32 (T.geScalar ds.settings.labelRate (uniform device b)))) in
+  let narrIds = T.selectWhere (T.reshape [b, 1] flip) (T.indexSelect 0 row chunk.narrFlipped) (T.indexSelect 0 row chunk.narrIds) in
+  let ids = T.selectWhere (T.reshape [b, 1] useNarrative) narrIds (T.indexSelect 0 local chunk.labelIds) in
+  let lengths = T.selectWhere useNarrative (T.indexSelect 0 row chunk.narrLen) (T.indexSelect 0 local chunk.labelLen) in
+  (latents, ids, lengths)
+
+-- A batch of `size` random images: their latents (size, 16, h, w) as float32
+-- on `device`, caption ids (size, max tokens) and lengths (size) as `Int64`
+-- on `device`, and the lengths as a list.
+fun batch ds (size : Int) (device : Device) =
+  let picks = V.map (\u -> min (ds.count - 1) (floor (u * toFloat ds.count))) (T.toFloats (T.rand [size])) in
+  let chunkOf = \i -> V.foldl (\found (k, s) -> if i >= s then k else found) 0 (V.zip (V.range 0 (V.length ds.starts)) ds.starts) in
+  let parts =
+    V.concatMap
+      (\(k, chunk) ->
+        let start = V.getOr 0 ds.starts k in
+        let mine = V.map (\i -> i - start) (V.filter (\i -> chunkOf i == k) picks) in
+        if V.isEmpty mine then []
+        else [drawFrom ds chunk (T.to ds.device (T.fromInts [V.length mine] mine))])
+      (V.zip (V.range 0 (V.length ds.chunks)) ds.chunks)
+  in
+  let latents = T.cast Dtype.Float32 (T.to device (T.cat 0 (V.map (\(l, _, _) -> l) parts))) in
+  let ids = T.to device (T.cat 0 (V.map (\(_, i, _) -> i) parts)) in
+  let lengths = T.to device (T.cat 0 (V.map (\(_, _, n) -> n) parts)) in
+  (latents, ids, lengths, T.toInts lengths)
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+def scratch = "target/test-latents"
+
+fun torch body = toResult (\() -> T.run (\() -> T.scope body))
+
+-- Random uint8 images (n, s, s, 3).
+fun randomImages (n : Int) (s : Int) = T.cast Dtype.UInt8 (T.mulScalar 255.0 (T.rand [n, s, s, 3]))
+
+@test fun shardLatentsRoundTrip () =
+  let dir = "${scratch}-encode" in
+  let _ = createDirAll dir in
+  let got =
+    torch (\() ->
+      let vae = QwenVae.load "tests/fixtures/qwen_vae/vae" Dtype.Float32 Device.Cpu in
+      let images = randomImages 5 32 in
+      let _ = T.saveWeights "${dir}/shard-00000.safetensors" [("images", images)] in
+      let _ = encodeShard vae "${dir}/shard-00000.safetensors" "${dir}/shard-00000.latents.safetensors" 2 True in
+      let w = T.openWeights "${dir}/shard-00000.latents.safetensors" in
+      let lat = T.storedWeight w "latents" in
+      let flipped = T.storedWeight w "flipped" in
+      let _ = T.closeWeights w in
+      let direct = T.noGrad (\() -> QwenVae.normalize vae (QwenVae.encode vae (pixels vae False images))) in
+      let mirrored = T.noGrad (\() -> QwenVae.normalize vae (QwenVae.encode vae (pixels vae True images))) in
+      let near = \(a : Tensor) (b : Tensor) -> rms (T.sub (T.cast Dtype.Float32 a) b) <= 0.01 * rms b in
+      (T.dtype lat, T.shape lat, T.shape flipped, near lat direct, near flipped mirrored, near flipped direct))
+  in assertEq got (Ok (Dtype.BFloat16, [5, 16, 4, 4], [5, 16, 4, 4], True, True, False)) "bf16 latents of each image and of its mirror"
+
+-- A dataset whose image i has latents all i, label caption ids all i and
+-- narrative ids all 1000 + i (2000 + i mirrored); image 1 of each shard has
+-- no narrative and image 2 two.
+fun writeFakeShard (dir : String) (shard : Int) (base : Int) (n : Int) (max : Int) =
+  let name = "shard-0000${shard}" in
+  let _ = St.ok (writeString ("${dir}/${name}.jsonl", "")) in
+  let _ = T.saveWeights "${dir}/${name}.safetensors" [("images", randomImages n 8)] in
+  let constant = \(v : Int) -> T.full [1, 16, 2, 2] (toFloat v) in
+  let lat = T.cast Dtype.BFloat16 (T.cat 0 (V.map (\i -> constant (base + i)) (V.range 0 n))) in
+  let _ = T.saveWeights "${dir}/${name}.latents.safetensors" [("latents", lat), ("flipped", lat)] in
+  let narrated = V.concatMap (\i -> if i == 1 then [] else if i == 2 then [i, i] else [i]) (V.range 0 n) in
+  let m = V.length narrated + 1 in
+  let rows = \(f : Int -> Int) (xs : [Int]) -> V.concatMap (\i -> V.replicate max (f i)) xs in
+  T.saveWeights "${dir}/${name}.tokens.safetensors" [
+    ("label_ids", T.fromInts [n, max] (rows (\i -> base + i) (V.range 0 n))),
+    ("label_len", T.fromInts [n] (V.replicate n 2)),
+    ("narr_ids", T.fromInts [m, max] (V.concat [rows (\i -> 1000 + base + i) narrated, V.replicate max 0])),
+    ("narr_flipped", T.fromInts [m, max] (V.concat [rows (\i -> 2000 + base + i) narrated, V.replicate max 0])),
+    ("narr_len", T.fromInts [m] (V.replicate m 3)),
+    ("narr_image", T.fromInts [m] (V.pushBack narrated 0)),
+    ("narr_first", T.fromInts [n] (V.map (\i -> if i == 0 then 0 else if i == 1 then 0 - 1 else if i == 2 then 1 else i) (V.range 0 n))),
+    ("narr_count", T.fromInts [n] (V.map (\i -> if i == 1 then 0 else if i == 2 then 2 else 1) (V.range 0 n)))
+  ]
+
+use Genera.Safetensors as St
+
+@test fun batchesPairImagesWithTheirCaptions () =
+  let dir = "${scratch}-batches" in
+  let _ = createDirAll dir in
+  let got =
+    torch (\() ->
+      let _ = writeFakeShard dir 0 0 4 3 in
+      let _ = writeFakeShard dir 1 4 5 3 in
+      let _ = writeFakeShard dir 2 9 4 3 in
+      -- Two chunks, the first of two shards, whose narratives' rows shift.
+      let ds = load dir { chunkShards = 2, labelRate = 0.3, flip = True } Device.Cpu in
+      let (latents, ids, lengths, list) = batch ds 64 Device.Cpu in
+      let image = V.map (\x -> F.round x) (T.toFloats (T.meanDim 1 (T.reshape [64, 64] latents))) in
+      let first = V.map (\r -> V.getOr 0 r 0) (V.map (\i -> V.slice (T.toInts ids) (i * 3) (i * 3 + 3)) (V.range 0 64)) in
+      -- Each caption is its image's: a label caption (i), or a narrative as
+      -- written (1000 + i) or mirrored (2000 + i); images 1, 5 and 10 have
+      -- only labels.
+      let paired = V.all (\(i, c) -> c == i or c == 1000 + i or c == 2000 + i) (V.zip image first) in
+      let unnarrated = V.all (\(i, c) -> not (i == 1 or i == 5 or i == 10) or c == i) (V.zip image first) in
+      let kinds = (V.any (\c -> c < 1000) first, V.any (\c -> c >= 1000 and c < 2000) first, V.any (\c -> c >= 2000) first) in
+      let lengthsRight = V.all (\(c, n) -> if c < 1000 then n == 2 else n == 3) (V.zip first list) in
+      (ds.count, V.length ds.chunks, T.shape latents, T.shape ids, paired, unnarrated, kinds, lengthsRight, V.length list))
+  in assertEq got (Ok (13, 2, [64, 16, 2, 2], [64, 3], True, True, (True, True, True), True, 64)) "every image with one of its own captions, from both chunks"

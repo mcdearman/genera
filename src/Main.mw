@@ -39,6 +39,7 @@ mod QwenEdit
 mod Server
 mod Captions
 mod TextEncoder
+mod Latents
 
 use Std.Exn (toResult)
 use Std.Collections.Vector as V
@@ -54,6 +55,7 @@ use Genera.Bpe as Bpe
 use Genera.EditTasks as EditTasks
 use Genera.Captions as Captions
 use Genera.TextEncoder as TextEncoder
+use Genera.Latents as Latents
 use Std.Time as Time
 
 def usage =
@@ -79,6 +81,7 @@ fun command (args : [String]) =
   | "serve" -> Server.command (V.drop args 1)
   | "captions" -> Captions.collect (V.getOr "" args 1)
   | "tokenize" -> Captions.tokenize (V.drop args 1)
+  | "latents" -> Latents.command (V.drop args 1)
   | "text-model" -> TextEncoder.randomCommand (V.drop args 1)
   | "text-check" -> TextEncoder.checkCommand (V.drop args 1)
   | "tokens" ->
