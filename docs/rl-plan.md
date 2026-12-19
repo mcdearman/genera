@@ -67,6 +67,11 @@ In Meadow, on tensors, each with tests:
   mask), each with its exact target and mask, so every reward above has a
   ground truth.
 
+The pixel rewards and the synthetic tasks are in `src/Rewards.mw` and
+`src/EditTasks.mw` (`meadow run . -- edit-tasks <dataset dir> <out dir>
+<count> [seed]`); PSNR and SSIM match scikit-image within 2e-6
+(`tools/parity/rewards.py`). Perceptual similarity is still to come.
+
 ## 4. Headless render path (Mira)
 
 For 3D and scene edits, rendering is in the inner loop. Needed from Mira:
