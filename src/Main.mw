@@ -11,6 +11,14 @@
 --   meadow run . -- generate <Qwen-Image dir> <out.png> <prompt> [key=value...]
 --   meadow run . -- edit <Qwen-Image-Edit dir> <source.png> <out.png> <instruction> [key=value...]
 --   meadow run . -- serve <weights dir> [port] [key=value...]   the generator over HTTP, for the app (docs/app.md)
+--   meadow run . -- captions configs/collect-captions-256.json   photos with Localized Narratives and label captions
+--   meadow run . -- tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n]
+--   meadow run . -- latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n]
+--   meadow run . -- train-t2i configs/t2i-250m-256.json         train the text-to-image model, or resume
+--   meadow run . -- t2i <run dir> <out.png> <prompt> [steps=30] [cfg=4.0] [seed=0] [count=4] [shift=1.0]
+--   meadow run . -- t2i-params <config.json>                    the text-to-image model's size
+--   meadow run . -- text-model <dir> [dim=64] [layers=2] ...     a tiny random Qwen2, for CPU runs
+--   meadow run . -- text-check <Qwen2 dir> [prompt]             the next tokens a Qwen2 predicts
 
 mod Fields
 mod Nn
@@ -65,6 +73,9 @@ use Std.Time as Time
 def usage =
   "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text> | edit-tasks <dataset dir> <out dir> <count> [seed] | generate <Qwen-Image dir> <out.png> <prompt> [key=value...] | edit <Qwen-Image-Edit dir> <source.png> <out.png> <instruction> [key=value...] | serve <Qwen-Image dir> [port] [key=value...] | rl <config.json>"
 
+def t2iUsage =
+  "       meadow run . -- captions <config.json> | tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n] | latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n] | train-t2i <config.json> | t2i <run dir> <out.png> <prompt> [steps=…] [cfg=…] [seed=…] [count=…] | t2i-params <config.json> | text-model <dir> | text-check <Qwen2 dir> [prompt]"
+
 fun command (args : [String]) =
   match V.getOr "" args 0 with
   | "collect" -> Collect.collect (V.getOr "" args 1)
@@ -95,7 +106,7 @@ fun command (args : [String]) =
       let (tok, loading) = Time.timed (\() -> Bpe.load (V.getOr "" args 1)) in
       let (ids, encoding) = Time.timed (\() -> Bpe.encode tok (V.getOr "" args 2)) in
       println "${ids}\n(loaded in ${Time.formatNanos loading}, encoded in ${Time.formatNanos encoding})"
-  | _ -> println usage
+  | _ -> println "${usage}\n${t2iUsage}"
 
 fun main () =
   match toResult (\() -> command (argv ())) with

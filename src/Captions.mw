@@ -250,12 +250,14 @@ fun shardFiles (out : String) =
   |> V.filter (\name -> S.startsWith "shard-" name and S.endsWith ".safetensors" name and V.length (S.split "." name) == 2)
   |> Sort.sort
 
-fun writeDataset settings (out : String) =
+-- `dataset.json`; with `final`, also how many images have a narrative,
+-- which reads every caption file.
+fun writeDataset settings (out : String) (final : Bool) =
   let shards = V.filter (\name -> exists "${out}/${captionsName name}") (shardFiles out) in
   let counts = V.map (\name -> Collect.shardCount "${out}/${name}") shards in
   let q = St.quote in
   let narrated =
-    if V.isEmpty shards then 0
+    if V.isEmpty shards or not final then 0
     else match S.toInt (S.trim (St.shell "cat ${q out}/shard-*.jsonl | grep -vc '\"narratives\": \\[\\]' || true")) with
          | Just n -> n
          | None -> 0
@@ -291,10 +293,10 @@ fun collect (configPath : String) =
       (\i ->
         let (n, ns) = Time.timed (\() -> buildShard settings out selection i) in
         let _ = say "shard ${i + 1}/${shards}: ${n} images in ${Time.formatNanos ns}" in
-        writeDataset settings out)
+        writeDataset settings out False)
       now
   in
-  let _ = writeDataset settings out in
+  let _ = writeDataset settings out True in
   if V.length now < V.length todo then say "stopping after ${V.length now} shards; ${V.length todo - V.length now} to go"
   else say "done: ${out}/dataset.json"
 

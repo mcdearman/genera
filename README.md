@@ -160,6 +160,97 @@ The instance's own JupyterLab, whose password is shown only in the Jarvis
 Labs dashboard, can show `/home/logs/bootstrap.log` and run the bootstrap by
 hand. From a machine with SSH, `jl ssh <id>` does the same.
 
+## Text to image: LatentDit (stages 2 and 3)
+
+The next model: a 252M-parameter **text-conditioned MMDiT on Qwen-Image's VAE
+latents at 256 px**, trained from scratch on Open Images photos with
+human-spoken captions, sized for about 30-35 hours of one A100-80GB.
+
+- **Data** (`src/Captions.mw`, `tools/*.pl`): every Open Images training
+  photo that [Localized Narratives](https://google.github.io/localized-narratives/)
+  (CC BY 4.0) describes, 503,050 of them, all among the 1.74M the public
+  bucket serves, with 506,070 narratives after light cleaning (35 words on
+  average). Each photo also gets a label caption from its verified labels
+  ("a photo of a dog, grass and a frisbee"), used for 20% of samples. 256 px
+  center crops in uint8 shards with their ids, captions beside each shard.
+- **Latents** (`src/Latents.mw`): Qwen-Image's 16-channel VAE, (16, 32, 32)
+  per image in bfloat16, normalized per channel, plus the latents of the
+  mirrored image: mirroring a latent is 41% (of its RMS) away from encoding the
+  mirrored photo, measured on real weights, so flips are encoded. Narratives
+  are tokenized as written and with left and right swapped, for the mirrors.
+- **Text** (`src/TextEncoder.mw`): Qwen2.5-1.5B (Apache 2.0), frozen, run
+  online in bfloat16; the states after 21 of its 28 layers, up to 128 tokens.
+- **Model** (`src/LatentDit.mw`): dual-stream blocks with joint attention
+  (SD3's MMDiT), patch 2 (256 image tokens), adaLN-Zero from the timestep and
+  the pooled caption, 2D rope on image tokens and none on text, QK-norm,
+  SwiGLU; dim 768, depth 12, 12 heads.
+- **Objective** (`src/LatentFlow.mw`): rectified flow with v-prediction,
+  logit-normal times with a resolution shift (1 at 256 px), 10% of captions
+  dropped for guidance; Euler sampling with CFG.
+- **Training** (`src/TrainT2I.mw`): bf16 autocast over fp32 weights, AdamW
+  with warmup through `setLearningRate`, gradient clipping, EMA, micro-batches,
+  `saveWeights` checkpoints, resume, sample grids decoded by the VAE.
+
+```sh
+meadow run . -- captions configs/collect-captions-256.json        # photos and captions
+meadow run . -- tokenize data/captions-256 /home/hf/Qwen2.5-1.5B   # caption token ids
+meadow run . -- latents data/captions-256 /home/hf/Qwen-Image/vae  # VAE latents (GPU)
+meadow run . -- train-t2i configs/t2i-250m-256.json                # train, or resume
+meadow run . -- t2i runs/t2i-250m-256 out.png "a red fox in the snow" steps=30 cfg=4.0 seed=1
+meadow run . -- t2i-params configs/t2i-250m-256.json               # the model's size
+```
+
+On a CPU, the same pipeline runs end to end on 384 validation photos at
+128 px with a tiny random Qwen2 (and the real VAE, 254 MB):
+
+```sh
+meadow run . -- captions configs/captions-trial.json
+meadow run . -- text-model data/tiny-qwen2       # then copy vocab.json, merges.txt and
+                                                 # tokenizer_config.json of Qwen2.5 into it
+mkdir -p data/qwen-image-vae && for f in config.json diffusion_pytorch_model.safetensors; do
+  curl -sfL https://huggingface.co/Qwen/Qwen-Image/resolve/main/vae/$f -o data/qwen-image-vae/$f; done
+meadow run . -- tokenize data/captions-trial data/tiny-qwen2
+meadow run . -- latents data/captions-trial data/qwen-image-vae
+meadow run . -- train-t2i configs/t2i-cpu.json   # 800 steps, about 2 minutes on 4 cores
+```
+
+### The GPU plan
+
+Job lines for `jarvis/jobs.txt`, in order (the instance needs about 140 GB
+free under /home: 100 GB of 256 px images, which can go once encoded, 33 GB
+of latents; and about 40 GB of host memory, where training keeps the
+latents):
+
+```
+t2i-fetch-1 now pip install -q -U huggingface_hub hf_transfer && HF_HUB_ENABLE_HF_TRANSFER=1 python -c "from huggingface_hub import snapshot_download as s; print(s('Qwen/Qwen2.5-1.5B', local_dir='/home/hf/Qwen2.5-1.5B', allow_patterns=['*.json','*.txt','*.safetensors']))" && meadow run . -- text-check /home/hf/Qwen2.5-1.5B "The capital of France is" && python tools/parity/qwen2_text.py /home/hf/Qwen2.5-1.5B "The capital of France is"
+t2i-captions-1 sh meadow run . -- captions configs/collect-captions-256.json
+t2i-tokenize-1 sh seq 0 7 | xargs -P 8 -I{} meadow run . -- tokenize data/captions-256 /home/hf/Qwen2.5-1.5B part={}/8
+t2i-latents-1 sh meadow run . -- latents data/captions-256 /home/hf/Qwen-Image/vae batch=64 flips=1
+t2i-probe-1 sh meadow run . -- train-t2i configs/t2i-250m-256-probe.json
+t2i-mem-1 now until grep -q '"step":100,' runs/t2i-probe/metrics.jsonl 2>/dev/null; do sleep 20; done; nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv; free -g
+t2i-train-1 sh meadow run . -- train-t2i configs/t2i-250m-256.json
+t2i-sample-1 sh meadow run . -- t2i runs/t2i-250m-256 runs/t2i-250m-256/samples/fox.png "A red fox sitting in the snow, and in the background there are trees." seed=1
+```
+
+| step | work | estimate | cost at $1.49/h |
+| --- | --- | --- | --- |
+| fetch | 3.1 GB of weights, a next-token check against transformers | 5 min | $0.1 |
+| captions | 19 GB of metadata streamed, 503k photos downloaded and cropped | 1-3 h (CPU-bound: 52 photos/s on 4 cores here at 256 px) | $1.5-4.5 |
+| tokenize | 1.5M captions, ~1 ms an image per process, 8 processes | 5 min | $0.1 |
+| latents | 1M VAE encodes (with mirrors) at ~65 GFLOP each | 15-30 min | $0.5 |
+| probe | 300 steps: throughput and memory, before committing | 20 min | $0.5 |
+| train | 120k steps of 256 = 31M samples (~60 epochs, half of them mirrored) | 22-35 h | $33-52 |
+| total | | 25-40 h | $37-60 |
+
+The training estimate: a sample costs about 0.20 TFLOP in the transformer
+(forward 68 GFLOP: 43 for the image stream's 256 tokens, 19 for ~120 padded
+text tokens, 5 for attention; backward twice that) plus 0.12 TFLOP in the
+text encoder, 0.32 TFLOP in all. `dit-s-64` measured 620 images/s in TF32,
+55 GFLOP a sample, 34 TFLOP/s (22% of the A100's TF32 peak); at 25-40% of
+the bf16 peak (larger matrices, bf16) a step runs 245-390 samples/s. The
+probe's `images_per_sec` replaces this guess; set `steps` to what the budget
+buys (35 h at 245/s is 120k steps).
+
 ## Configs
 
 | config                     | what                                                       |
@@ -172,6 +263,11 @@ hand. From a machine with SSH, `jl ssh <id>` does the same.
 | `dit-b-128.json`           | DiT-B (~130M params), 128 px, patch 8                      |
 | `rl-cpu.json`              | Flow-GRPO on a toy reward from `learn-cpu`'s EMA, on CPU   |
 | `rl-dit-s-64.json`         | the same from `dit-s-64`'s EMA, on a GPU                   |
+| `collect-captions-256.json`| every narrated Open Images photo (503k), 256 px, captions  |
+| `captions-trial.json`      | 384 validation photos with narratives, 128 px              |
+| `t2i-cpu.json`             | a tiny text-to-image model on the trial captions, on CPU   |
+| `t2i-250m-256.json`        | LatentDit (252M params) on 256 px latents, on an A100      |
+| `t2i-250m-256-probe.json`  | the same for 300 steps: throughput and memory              |
 
 ## Layout
 
@@ -189,6 +285,12 @@ hand. From a machine with SSH, `jl ssh <id>` does the same.
 | `src/Safetensors.mw`    | `.safetensors` files and their metadata                |
 | `src/Images.mw`         | writing PNG grids                                      |
 | `tools/jarvis.sh`       | training on Jarvis Labs                                |
+| `src/Captions.mw`       | the caption dataset, and tokenizing it                 |
+| `src/TextEncoder.mw`    | Qwen2.5-1.5B as the frozen text encoder                |
+| `src/Latents.mw`        | VAE latents of the shards, and training batches        |
+| `src/LatentDit.mw`      | the text-to-image MMDiT                                |
+| `src/LatentFlow.mw`     | rectified flow in latent space: loss and sampler       |
+| `src/TrainT2I.mw`       | text-to-image training, checkpoints, `t2i`             |
 
 ## What MeadowTorch does not have yet
 

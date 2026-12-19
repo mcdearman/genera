@@ -22,18 +22,19 @@
 -- `layers` in the config changes it.
 --
 -- **Online, not precomputed.** Precomputed states would take 1536 x 2 bytes
--- a token: about 130 KB for an average narrative (42 tokens) and up to
--- 390 KB at 128 tokens, 70-100 GB for the dataset's 1M captions, mirrored
--- ones and label captions, more than the GPU or host memory holds, so they
--- would stream from disk. Run in bfloat16 without gradients the encoder costs
--- 2 x 1.0 GFLOP a token for 21 layers, about 0.12 TFLOP for a batch's
--- caption at the ~60 tokens length-sorted chunks pad to, against about
--- 0.6 TFLOP for the transformer's forward and backward on the same sample:
--- a fifth of the step. Captions are tokenized beforehand (`Captions`), and a
--- batch is encoded in `chunks` groups of similar length, each cut to its own
--- longest caption, so short label captions don't pay for long narratives.
--- Captions are right-padded, and attention is causal, so a caption's states
--- are the same whatever padding follows it.
+-- a token: 130 KB for an average narrative (42 tokens), up to 390 KB at 128,
+-- about 110 GB for the dataset's 506k narratives, their mirrored versions and
+-- 503k label captions, more than GPU or host memory holds, so they would
+-- have to stream from disk. Run in bfloat16 without gradients, 21 layers
+-- cost 2 x 0.98 GFLOP a token: about 0.12 TFLOP a caption at the ~60 tokens
+-- length-sorted chunks pad to, against about 0.2 TFLOP for the 250M
+-- transformer's forward and backward on a sample, so the encoder adds about
+-- half to a step, and keeps the data at 64 KB an image (latents and their
+-- mirrors) plus token ids. Captions are tokenized beforehand (`Captions`),
+-- and a batch is encoded in `chunks` groups of similar length, each cut to
+-- its own longest caption, so short label captions don't pay for long
+-- narratives. Captions are right-padded and attention is causal, so a
+-- caption's states are the same whatever padding follows it.
 
 use Std.Exn (raise)
 use Std.Json as Json

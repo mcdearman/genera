@@ -33,6 +33,11 @@ checked against their reference implementations:
 
 ## 2. Images from text
 
+- [x] Caption dataset: 503k narrated photos at 256 px, label captions (`captions`)
+- [x] Text encoder: Qwen2.5-1.5B through `QwenText`, online in bf16 (`TextEncoder`)
+- [x] MMDiT on latents, trainer and sampler (`LatentDit`, `train-t2i`, `t2i`); CPU proof
+- [ ] Run `t2i-250m-256` on Jarvis Labs (README: the GPU plan)
+
 Replace the class table with a text encoder, using the same conditioning path.
 
 - Captions: Open Images' Localized Narratives (CC BY 4.0) describe about
@@ -46,6 +51,9 @@ Replace the class table with a text encoder, using the same conditioning path.
   scale it, and Open Images has 1.7M more boxed photos.
 
 ## 3. Latent space and higher resolution
+
+- [x] Qwen-Image's VAE (ported, `QwenVae`) for latents instead of training one: `latents`
+- [ ] 512 px: shift 2, from the 256 px checkpoint
 
 Pixels at 64 to 128 px are the right start. Beyond 256 px a learned latent
 space is far cheaper.
