@@ -1,0 +1,308 @@
+-- QwenText: Qwen-Image's text encoder, the language model of Qwen2.5-VL-7B
+-- run on text alone, and the prompt encoding Qwen-Image's pipeline does
+-- with it.
+--
+-- The model is a decoder-only transformer, and Qwen-Image keeps its last
+-- hidden states (after the final norm) as the prompt's embeddings:
+--
+-- - a token embedding, then `num_hidden_layers` (28) pre-norm blocks, then a
+--   final RMSNorm; every RMSNorm has eps `rms_norm_eps` (1e-6) and is taken in
+--   float32 and cast back before its weight, as transformers' Qwen2RMSNorm is;
+-- - **grouped-query attention**: `num_attention_heads` (28) query heads share
+--   `num_key_value_heads` (4) key/value heads, each KV head serving a run of
+--   consecutive query heads; q, k and v have biases and the output has none;
+--   attention is causal;
+-- - **rotary positions** with base `rope_theta` (1e6), turning each head's two
+--   halves against each other (`rotate_half`). Qwen2.5-VL's rope is
+--   multimodal: it splits a head's frequencies into sections (16, 24, 24) for
+--   time, height and width positions. For text alone all three positions are
+--   the token's index, so every section turns by the same position and it is
+--   ordinary 1-D rope (checked against the reference in
+--   `tools/parity/qwen_text.py`);
+-- - a SwiGLU MLP, `down(silu(gate x) * up x)`, with no biases.
+--
+-- Weights are read with `Hub` under the published checkpoint's names
+-- (`model.embed_tokens.weight`, `model.layers.N...`, `model.norm.weight`), or
+-- transformers 5's (`model.language_model.*`); the vision tower and `lm_head`
+-- are not read. The config may nest the text model's values in `text_config`,
+-- as the real one does. Everything is computed in the dtype the weights are
+-- loaded in, bfloat16 or float32, but the norms (above) and the rotary angles,
+-- which are made in float32 and cast, as the reference does.
+
+use Std.Exn (raise)
+use Std.Json as Json
+use Std.Collections.Vector as V
+use Std.Num.Float as F
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Fields as J
+use Genera.Hub as Hub
+use Genera.Bpe as Bpe
+
+-- --- the model ---------------------------------------------------------------
+
+-- The text model's shape, from a `config.json`, `text_config` or not.
+fun configOf json =
+  let text = match Json.get "text_config" json with | Just t -> t | None -> json in
+  let heads = J.int (J.field "num_attention_heads" text) in
+  let dim = J.int (J.field "hidden_size" text) in
+  -- transformers 5 writes rope_theta inside `rope_parameters`.
+  let theta =
+    match Json.get "rope_parameters" text with
+    | Just params -> J.floatOr 10000.0 "rope_theta" params
+    | None -> J.floatOr 10000.0 "rope_theta" text
+  in
+  let config =
+    {
+      dim,
+      hidden = J.int (J.field "intermediate_size" text),
+      layers = J.int (J.field "num_hidden_layers" text),
+      heads,
+      kvHeads = J.intOr heads "num_key_value_heads" text,
+      headSize = J.intOr (dim / heads) "head_dim" text,
+      eps = J.floatOr 0.000001 "rms_norm_eps" text,
+      theta = J.floatOr theta "rope_theta" text
+    }
+  in
+  if config.heads % config.kvHeads != 0 then
+    raise "qwen text: ${config.heads} query heads do not share ${config.kvHeads} KV heads evenly"
+  else config
+
+-- The weights' name prefix in `source`: the checkpoint's, or transformers 5's.
+fun prefixOf source =
+  if Hub.has source "model.embed_tokens.weight" then "model."
+  else if Hub.has source "model.language_model.embed_tokens.weight" then "model.language_model."
+  else raise "qwen text: ${source.dir} has neither model.embed_tokens.weight nor model.language_model.embed_tokens.weight"
+
+-- The text encoder in the component directory `dir` (Qwen-Image's
+-- `text_encoder/`), its weights in `dtype` on `device`. The tensors belong to
+-- the caller's scope.
+fun load (dir : String) (dtype : Dtype) (device : Device) =
+  let config = configOf (Hub.config dir) in
+  let source = Hub.open dir in
+  let prefix = prefixOf source in
+  -- Each read in a scope of its own, so the CPU copy it is cast and moved
+  -- from is freed at once.
+  let get = \name -> T.scope (\() -> T.keep (Hub.get source dtype device "${prefix}${name}")) in
+  let layer =
+    \i ->
+      let at = \name -> get "layers.${i}.${name}" in
+      {
+        inputNorm = at "input_layernorm.weight",
+        qW = at "self_attn.q_proj.weight",
+        qB = at "self_attn.q_proj.bias",
+        kW = at "self_attn.k_proj.weight",
+        kB = at "self_attn.k_proj.bias",
+        vW = at "self_attn.v_proj.weight",
+        vB = at "self_attn.v_proj.bias",
+        oW = at "self_attn.o_proj.weight",
+        postNorm = at "post_attention_layernorm.weight",
+        gateW = at "mlp.gate_proj.weight",
+        upW = at "mlp.up_proj.weight",
+        downW = at "mlp.down_proj.weight"
+      }
+  in
+  let model =
+    {
+      config,
+      dtype,
+      device,
+      embed = get "embed_tokens.weight",
+      layers = V.map layer (V.range 0 config.layers),
+      norm = get "norm.weight",
+      -- Which KV head each query head reads: KV head h serves query heads
+      -- h * group .. (h + 1) * group - 1, as transformers' repeat_kv lays them.
+      kvOfHead =
+        T.scope (\() ->
+          T.keep (T.to device (T.fromInts [config.heads] (V.map (\h -> h / (config.heads / config.kvHeads)) (V.range 0 config.heads)))))
+    }
+  in
+  let _ = Hub.close source in
+  model
+
+-- `x` divided by its root mean square over the last dimension, in float32,
+-- then cast back and scaled by `weight`: transformers' Qwen2RMSNorm.
+fun rmsNorm (eps : Float) (weight : Tensor) (x : Tensor) =
+  let last = T.ndim x - 1 in
+  let wide = T.cast Dtype.Float32 x in
+  let meanSquare = T.unsqueeze last (T.meanDim last (T.mul wide wide)) in
+  let normed = T.mul wide (T.powScalar (0.0 - 0.5) (T.addScalar eps meanSquare)) in
+  T.mul weight (T.cast (T.dtype x) normed)
+
+-- The rotary cosines and sines for positions 0 .. tokens - 1, each
+-- (tokens, headSize): frequency i turns by position / theta^(2i / headSize),
+-- and both halves of a head use the same frequencies.
+fun rotary model (tokens : Int) =
+  let half = model.config.headSize / 2 in
+  let inverse =
+    T.fromFloats [1, half] (V.map (\i -> 1.0 / F.pow model.config.theta (toFloat (2 * i) / toFloat model.config.headSize)) (V.range 0 half))
+  in
+  let positions = T.cast Dtype.Float32 (T.reshape [tokens, 1] (T.arange 0 tokens)) in
+  let angles = T.mul positions inverse in
+  let both = T.cat 1 [angles, angles] in
+  let place = \t -> T.cast model.dtype (T.to model.device t) in
+  (place (T.cos both), place (T.sin both))
+
+-- q * cos + rotate_half(q) * sin, for `t` (batch, heads, tokens, headSize).
+fun rotate (cos : Tensor) (sin : Tensor) (t : Tensor) =
+  let half = T.size t 3 / 2 in
+  let turned = T.cat 3 [T.neg (T.narrow 3 half half t), T.narrow 3 0 half t] in
+  T.add (T.mul t cos) (T.mul turned sin)
+
+-- (batch, tokens, n * headSize) as (batch, n, tokens, headSize).
+fun splitHeads (n : Int) (size : Int) (x : Tensor) =
+  T.transpose 1 2 (T.reshape [T.size x 0, T.size x 1, n, size] x)
+
+fun attention model layer (cos : Tensor) (sin : Tensor) (x : Tensor) =
+  let c = model.config in
+  let batch = T.size x 0 in
+  let tokens = T.size x 1 in
+  let q = rotate cos sin (splitHeads c.heads c.headSize (T.linear layer.qW (Just layer.qB) x)) in
+  let k = rotate cos sin (splitHeads c.kvHeads c.headSize (T.linear layer.kW (Just layer.kB) x)) in
+  let v = splitHeads c.kvHeads c.headSize (T.linear layer.vW (Just layer.vB) x) in
+  -- Each query head gets its group's keys and values.
+  let share = \t -> if c.kvHeads == c.heads then t else T.indexSelect 1 model.kvOfHead t in
+  let out = T.attention True q (share k) (share v) in
+  T.linear layer.oW None (T.reshape [batch, tokens, c.heads * c.headSize] (T.transpose 1 2 out))
+
+fun mlp layer (x : Tensor) =
+  T.linear layer.downW None (T.mul (T.silu (T.linear layer.gateW None x)) (T.linear layer.upW None x))
+
+fun block model (cos : Tensor) (sin : Tensor) (x : Tensor) layer =
+  let eps = model.config.eps in
+  let x1 = T.add x (attention model layer cos sin (rmsNorm eps layer.inputNorm x)) in
+  T.add x1 (mlp layer (rmsNorm eps layer.postNorm x1))
+
+-- The last hidden states (batch, tokens, dim), after the final norm, of the
+-- `Int64` token ids (batch, tokens). Every token is attended to: there is no
+-- padding mask, which a batch of one prompt does not need.
+fun forward model (ids : Tensor) =
+  let (cos, sin) = rotary model (T.size ids 1) in
+  let x = T.embedding model.embed (T.to model.device ids) in
+  rmsNorm model.config.eps model.norm (V.foldl (block model cos sin) x model.layers)
+
+-- --- prompts -----------------------------------------------------------------
+
+-- Qwen-Image's chat template: the prompt goes between `templateStart` and
+-- `templateEnd`, and the first `templateDrop` tokens, the system message and
+-- the user turn's opening, are dropped from the embeddings.
+def templateStart =
+  "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n"
+
+def templateEnd = "<|im_end|>\n<|im_start|>assistant\n"
+
+def templateDrop = 34
+
+-- The most tokens the pipeline embeds a prompt to: the tokenizer cuts the
+-- templated text at 1024 + 34 tokens.
+def maxPromptTokens = 1024
+
+-- The token ids of `prompt` in the template, cut as the pipeline's tokenizer
+-- cuts them (the template's end goes too, if the prompt is that long).
+fun promptIds tok (prompt : String) =
+  V.take (Bpe.encode tok "${templateStart}${prompt}${templateEnd}") (maxPromptTokens + templateDrop)
+
+-- The embeddings of templated token ids: the text encoder's last hidden
+-- states, (1, n, dim), without the template's first 34 tokens and at most
+-- `maxTokens` of them (the pipeline's `max_sequence_length`, 512 by default,
+-- at most 1024); and n. One prompt, so no padding and no mask: every position
+-- is a real token. They outlive the caller's scope's inner work, and belong
+-- to it.
+fun embedIds model (maxTokens : Int) (ids : [Int]) =
+  if maxTokens > maxPromptTokens then raise "qwen text: max tokens ${maxTokens} is over ${maxPromptTokens}"
+  else
+    let total = V.length ids in
+    let count = min maxTokens (total - templateDrop) in
+    if count <= 0 then raise "qwen text: ${total} ids are no more than the template's first ${templateDrop}"
+    else
+      let embeddings =
+        T.noGrad (\() ->
+          T.scope (\() ->
+            let hidden = forward model (T.fromInts [1, total] ids) in
+            T.keep (T.narrow 1 templateDrop count hidden)))
+      in (embeddings, count)
+
+-- A prompt's embeddings, (1, n, dim), and n, as Qwen-Image's pipeline
+-- (`_get_qwen_prompt_embeds`, then `encode_prompt`'s cut at `maxTokens`)
+-- makes them.
+fun encodePrompt model tok (maxTokens : Int) (prompt : String) = embedIds model maxTokens (promptIds tok prompt)
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+def fixtures = "tests/fixtures/qwen_text"
+
+fun torch body = toResult (\() -> T.run (\() -> T.scope body))
+
+-- The largest absolute difference between `a` and `b`, and the largest
+-- absolute value of `b`.
+fun errors (a : Tensor) (b : Tensor) =
+  let biggest = \t -> V.foldl (\m x -> if F.abs x > m then F.abs x else m) 0.0 (T.toFloats t) in
+  (biggest (T.sub (T.cast Dtype.Float32 a) b), biggest b)
+
+-- The reference's last hidden states for the tiny model's fixed tokens, and
+-- what this module computes for them with the weights in `dtype`.
+fun againstReference (dtype : Dtype) (expectedName : String) =
+  let model = load "${fixtures}/model" dtype Device.Cpu in
+  let expected = Hub.open fixtures in
+  let ids = Hub.get expected Dtype.Int64 Device.Cpu "input_ids" in
+  let want = Hub.get expected Dtype.Float32 Device.Cpu expectedName in
+  let _ = Hub.close expected in
+  let got = T.noGrad (\() -> forward model ids) in
+  (T.shape got == T.shape want, T.dtype got == dtype, errors got want)
+
+@test fun matchesTheReferenceInFloat32 () =
+  match torch (\() -> againstReference Dtype.Float32 "hidden") with
+  | Ok (sameShape, sameDtype, (worst, scale)) ->
+      let _ = println "float32: max abs error ${worst}, max abs value ${scale}, relative ${worst / scale}" in
+      let _ = assertTrue (sameShape and sameDtype) "a float32 hidden state per token" in
+      assertTrue (worst <= 0.0001 * scale) "within 1e-4 of the reference, relative to its largest value"
+  | Err why -> assertEq why "" "the tiny model runs"
+
+@test fun nearTheReferenceInBFloat16 () =
+  match torch (\() -> againstReference Dtype.BFloat16 "hidden_bf16") with
+  | Ok (sameShape, sameDtype, (worst, scale)) ->
+      let _ = println "bfloat16: max abs error ${worst}, max abs value ${scale}, relative ${worst / scale}" in
+      let _ = assertTrue (sameShape and sameDtype) "a bfloat16 hidden state per token" in
+      -- bfloat16 keeps 8 bits of mantissa; summation orders differ between
+      -- the two.
+      assertTrue (worst <= 0.02 * scale) "within 2% of the reference's bfloat16 run"
+  | Err why -> assertEq why "" "the tiny model runs in bfloat16"
+
+@test fun readsTheRealConfig () =
+  if not (exists "/home/user/refs/qwen-image/text_encoder/config.json") then ()
+  else
+    let c = configOf (Hub.config "/home/user/refs/qwen-image/text_encoder") in
+    assertEq
+      (c.dim, c.hidden, c.layers, c.heads, c.kvHeads, c.headSize, c.eps, c.theta)
+      (3584, 18944, 28, 28, 4, 128, 0.000001, 1000000.0)
+      "Qwen2.5-VL-7B's language model"
+
+-- The templated prompt's ids are the pipeline's, from Qwen2TokenizerFast.
+@test fun templatesAsThePipeline () =
+  if not (exists "/home/user/refs/qwen-image/tokenizer/vocab.json") then ()
+  else
+    let tok = Bpe.load "/home/user/refs/qwen-image/tokenizer" in
+    let fixture = J.field "template" (J.load "${fixtures}/tokens.json") in
+    let ids = promptIds tok (J.text (J.field "prompt" fixture)) in
+    let _ = assertEq (J.int (J.field "drop" fixture)) templateDrop "34 tokens dropped" in
+    assertEq ids (J.ints (J.field "ids" fixture)) "the template's ids"
+
+-- The prompt embeddings of the fixture's 40 ids: the reference's hidden
+-- states past the first 34, cut at the maximum.
+@test fun embedsPastTheTemplate () =
+  let got =
+    torch (\() ->
+      let model = load "${fixtures}/model" Dtype.Float32 Device.Cpu in
+      let expected = Hub.open fixtures in
+      let ids = T.toInts (Hub.get expected Dtype.Int64 Device.Cpu "input_ids") in
+      let want = Hub.get expected Dtype.Float32 Device.Cpu "hidden" in
+      let (all, n) = embedIds model 512 ids in
+      let (cut, m) = embedIds model 4 ids in
+      (
+        (n, T.shape all, T.allclose 0.0001 all (T.narrow 1 34 6 want)),
+        (m, T.shape cut, T.allclose 0.0001 cut (T.narrow 1 34 4 want))
+      ))
+  in assertEq got (Ok ((6, [1, 6, 112], True), (4, [1, 4, 112], True))) "the last six tokens, or the first four of them"

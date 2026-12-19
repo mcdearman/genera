@@ -4,6 +4,7 @@
 --   meadow run . -- train configs/dit-s-64.json               train, or resume
 --   meadow run . -- sample <run dir> <count> [class...]       images from a trained run
 --   meadow run . -- classes <dataset dir>                     the classes a dataset has
+--   meadow run . -- tokens <tokenizer dir> <text>             Qwen2 token ids of a text
 
 mod Fields
 mod Nn
@@ -19,6 +20,9 @@ mod Hub
 mod QwenSchedule
 mod QwenVae
 mod QwenDit
+mod Unicode
+mod Bpe
+mod QwenText
 
 use Std.Exn (toResult)
 use Std.Collections.Vector as V
@@ -26,9 +30,11 @@ use Std.String as S
 use Genera.Collect as Collect
 use Genera.Train as Train
 use Genera.Data as Data
+use Genera.Bpe as Bpe
+use Std.Time as Time
 
 def usage =
-  "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir>"
+  "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text>"
 
 fun command (args : [String]) =
   match V.getOr "" args 0 with
@@ -43,6 +49,10 @@ fun command (args : [String]) =
       V.forEach
         (\c -> println "${c.index}\t${c.name}\t${c.caption}")
         (Data.describe (V.getOr "" args 1)).classes
+  | "tokens" ->
+      let (tok, loading) = Time.timed (\() -> Bpe.load (V.getOr "" args 1)) in
+      let (ids, encoding) = Time.timed (\() -> Bpe.encode tok (V.getOr "" args 2)) in
+      println "${ids}\n(loaded in ${Time.formatNanos loading}, encoded in ${Time.formatNanos encoding})"
   | _ -> println usage
 
 fun main () =
