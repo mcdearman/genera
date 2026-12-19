@@ -19,12 +19,14 @@ mod Collect
 mod Data
 mod Train
 mod Hub
+mod Resample
 mod QwenSchedule
 mod QwenVae
 mod QwenDit
 mod Unicode
 mod Bpe
 mod QwenText
+mod QwenVision
 mod QwenImage
 mod Rewards
 mod EditTasks
