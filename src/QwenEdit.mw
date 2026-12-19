@@ -273,7 +273,7 @@ fun edit (dir : String) (source : Tensor) (instruction : String) settings =
       let condRope = QwenDit.ropeFor dit shapes (T.size cond 1) in
       let uncondRope = QwenDit.ropeFor dit shapes (T.size uncond 1) in
       let _ = T.manualSeed settings.seed in
-      let start = T.to device (Schedule.startNoise [1, 16, latentH, latentW]) |> Schedule.pack |> T.cast dtype in
+      let start = T.to device (T.randn [1, 16, latentH, latentW]) |> Schedule.pack |> T.cast dtype in
       let step =
         \(z : Tensor) (i : Int) ->
           T.scope (\() ->

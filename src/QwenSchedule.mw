@@ -74,16 +74,6 @@ fun unpack (h : Int) (w : Int) (tokens : Tensor) =
   |> Nn.permute [0, 3, 1, 4, 2, 5]
   |> T.reshape [b, c, h, w]
 
--- The starting noise: a standard normal draw, clipped to +-3.3255. Qwen-Image
--- was tuned on noise drawn natively in bfloat16 (diffusers' randn_tensor),
--- whose uniforms have bfloat16's resolution, so |z| never exceeds
--- sqrt(-2 ln 2^-8) = 3.3255; a float32 draw's rarer, larger values (to ~5)
--- show up as blotchy texture in Qwen-Image-Edit's results. Clipping is a
--- stopgap until MeadowTorch can draw in bfloat16 directly.
-def noiseLimit = 3.3255
-
-fun startNoise (shape : [Int]) = T.clamp (0.0 - noiseLimit) noiseLimit (T.randn shape)
-
 -- One Euler step from `sigma` to `next` along the predicted velocity.
 fun step (sigma : Float) (next : Float) (velocity : Tensor) (latents : Tensor) =
   T.add latents (T.mulScalar (next - sigma) velocity)

@@ -98,7 +98,7 @@ fun generate (dir : String) (prompt : String) settings =
       let uncondRope = QwenDit.rope dit (1, patches, patches) (T.size uncond 1) in
       let _ = T.manualSeed settings.seed in
       let start =
-        T.to device (Schedule.startNoise [1, 16, latentSize, latentSize])
+        T.to device (T.randn [1, 16, latentSize, latentSize])
         |> Schedule.pack
         |> T.cast dtype
       in
