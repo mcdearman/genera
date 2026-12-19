@@ -44,16 +44,19 @@ setup() {
     (cd /home/meadow && git pull -q && scripts/install.sh --no-modify-path) > /home/logs/setup-meadow.log 2>&1 ||
       { note "setup: meadow failed"; tail -20 /home/logs/setup-meadow.log; return 1; }
   fi
-  if [ ! -f /home/.local/lib/libmeadow_torch.so ]; then
-    [ -d /home/MeadowTorch ] || git clone -q https://github.com/meadow-lang/MeadowTorch /home/MeadowTorch
-    cd /home/MeadowTorch && git pull -q
-    # Meadow dropped its float operators (`+.`, `<.`, ...); until MeadowTorch's
-    # own fix is merged, apply it here. Idempotent.
-    true  # MeadowTorch main has the float-operator fix since 0.8.0
+  # MeadowTorch follows its main branch: pulled at every start, and the shim
+  # rebuilt when the checkout moved (or was never built).
+  [ -d /home/MeadowTorch ] || git clone -q https://github.com/meadow-lang/MeadowTorch /home/MeadowTorch
+  (cd /home/MeadowTorch && git checkout -q -- . && git pull -q) || note "setup: MeadowTorch pull failed"
+  built=$(cat /home/.local/lib/meadow_torch.rev 2>/dev/null)
+  head=$(git -C /home/MeadowTorch rev-parse HEAD)
+  if [ ! -f /home/.local/lib/libmeadow_torch.so ] || [ "$built" != "$head" ]; then
     LIBTORCH=$(python -c 'import os, torch; print(os.path.dirname(torch.__file__))')
     export LIBTORCH
-    PREFIX=/home/.local shim/build.sh install > /home/logs/setup-shim.log 2>&1 ||
+    (cd /home/MeadowTorch && PREFIX=/home/.local shim/build.sh install) > /home/logs/setup-shim.log 2>&1 ||
       { note "setup: shim failed"; tail -20 /home/logs/setup-shim.log; return 1; }
+    echo "$head" > /home/.local/lib/meadow_torch.rev
+    note "setup: MeadowTorch shim built at $(git -C /home/MeadowTorch log --oneline -1)"
   fi
   # Genera's Meadow.toml finds MeadowTorch beside it.
   [ -e /home/MeadowTorch ] || return 1
