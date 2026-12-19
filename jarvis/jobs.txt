@@ -14,6 +14,8 @@ stop-4 stop collect-4
 collect-5 sh tools/collect.sh configs/collect-openimages-large.json
 stop-5 stop collect-5
 collect-6 sh tools/collect.sh configs/collect-openimages-large.json
+stop-6 stop collect-6
+collect-7 sh tools/collect.sh configs/collect-openimages-large.json
 train-1 train configs/dit-s-64.json
 fetch-qwen-1 now pip install -q -U huggingface_hub hf_transfer && HF_HUB_ENABLE_HF_TRANSFER=1 python -c "from huggingface_hub import snapshot_download as s; print(s('Qwen/Qwen-Image', local_dir='/home/hf/Qwen-Image', allow_patterns=['*.json','*.txt','*.safetensors','tokenizer/*','scheduler/*']))" && du -sh /home/hf/Qwen-Image/*
 qwen-1 now until grep -q 'Qwen-Image/vae' /home/logs/fetch-qwen-1.log; do sleep 30; done; mkdir -p runs/qwen && nvidia-smi --query-gpu=memory.used --format=csv && meadow run . -- generate /home/hf/Qwen-Image runs/qwen/fox.png "A red fox sitting in fresh snow at golden hour, detailed fur, shallow depth of field, wildlife photograph" seed=1 && meadow run . -- generate /home/hf/Qwen-Image runs/qwen/kitchen.png "A cozy kitchen with copper pots, a bowl of lemons on a wooden table, morning light through the window" seed=2 && meadow run . -- generate /home/hf/Qwen-Image runs/qwen/surfer.png "A surfer riding a large wave at sunset, spray in the air, action shot" seed=3

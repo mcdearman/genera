@@ -7,6 +7,6 @@
     "shard_size": 2048,
     "parallel": 48,
     "converters": 24,
-    "shards_per_run": 0
+    "shards_per_run": 2
   }
 }
