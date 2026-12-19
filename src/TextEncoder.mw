@@ -1,0 +1,276 @@
+-- TextEncoder: the frozen language model whose hidden states are the text
+-- tokens of the text-to-image model (`LatentDit`).
+--
+-- The encoder is **Qwen2.5-1.5B** (Apache 2.0, ungated), the base model of
+-- the family whose 7B vision-language sibling is Qwen-Image's text encoder.
+-- It is the same architecture `QwenText` runs (28 layers, GQA with biases on
+-- q, k and v, 1-D rope, SwiGLU, RMSNorm), smaller: hidden size 1536, 12 query
+-- heads and 2 key/value heads of 128, MLP 8960, rope theta 1e6. Its
+-- differences from Qwen2.5-VL's language model matter only outside what is
+-- used here: tied input and output embeddings (no `lm_head` is read either
+-- way), no multimodal rope sections (`QwenText.configOf` gives a plain
+-- `qwen2` config one section, which is ordinary 1-D rope), and a sliding
+-- window that is off. Its tokenizer is Qwen-Image's, token for token
+-- (vocab.json, merges.txt and the added tokens are equal).
+--
+-- **Which hidden states.** The states after `layers` of the 28 blocks
+-- (default 21, three quarters of the way), RMS-normalized without a learned
+-- scale; with all 28, the model's final norm, as Qwen-Image takes them. A
+-- base language model's last layers specialize in predicting the next
+-- token, and mid-to-late layers are the ones usually found to carry the most
+-- general meaning of a text; running 21 layers also costs a quarter less.
+-- `layers` in the config changes it.
+--
+-- **Online, not precomputed.** Precomputed states would take 1536 x 2 bytes
+-- a token: about 130 KB for an average narrative (42 tokens) and up to
+-- 390 KB at 128 tokens, 70-100 GB for the dataset's 1M captions, mirrored
+-- ones and label captions, more than the GPU or host memory holds, so they
+-- would stream from disk. Run in bfloat16 without gradients the encoder costs
+-- 2 x 1.0 GFLOP a token for 21 layers, about 0.12 TFLOP for a batch's
+-- caption at the ~60 tokens length-sorted chunks pad to, against about
+-- 0.6 TFLOP for the transformer's forward and backward on the same sample:
+-- a fifth of the step. Captions are tokenized beforehand (`Captions`), and a
+-- batch is encoded in `chunks` groups of similar length, each cut to its own
+-- longest caption, so short label captions don't pay for long narratives.
+-- Captions are right-padded, and attention is causal, so a caption's states
+-- are the same whatever padding follows it.
+
+use Std.Exn (raise)
+use Std.Json as Json
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Sort as Sort
+use Std.Collections.HashMap as H
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Fields as J
+use Genera.Hub as Hub
+use Genera.Bpe as Bpe
+use Genera.QwenText as QwenText
+use Genera.Safetensors as St
+
+fun settingsOf json =
+  let model = J.text (J.field "model" json) in
+  {
+    model,
+    -- The tokenizer's files: the model's directory unless said otherwise.
+    tokenizer = J.textOr model "tokenizer" json,
+    -- How many of the encoder's blocks to run; 0 is all of them.
+    layers = J.intOr 21 "layers" json,
+    maxTokens = J.intOr 128 "max_tokens" json,
+    chunks = J.intOr 4 "chunks" json
+  }
+
+-- The encoder, its weights in `dtype` on `device`, belonging to the caller's
+-- scope.
+fun load settings (dtype : Dtype) (device : Device) =
+  let qwen = QwenText.load settings.model dtype device in
+  let total = V.length qwen.layers in
+  let used = if settings.layers <= 0 or settings.layers > total then total else settings.layers in
+  {
+    qwen = { qwen | layers = V.take qwen.layers used },
+    used,
+    total,
+    dim = qwen.config.dim,
+    settings,
+    ones = T.scope (\() -> T.keep (T.to device (T.cast dtype (T.ones [qwen.config.dim]))))
+  }
+
+-- The hidden states (batch, tokens, dim) of right-padded `Int64` ids.
+fun hidden enc (ids : Tensor) =
+  let q = enc.qwen in
+  let (cos, sin) = QwenText.rotary q (T.size ids 1) in
+  let x = T.embedding q.embed (T.to q.device ids) in
+  let h = V.foldl (QwenText.block q cos sin) x q.layers in
+  QwenText.rmsNorm q.config.eps (if enc.used == enc.total then q.norm else enc.ones) h
+
+fun zerosOn (device : Device) (dtype : Dtype) (shape : [Int]) = T.to device (T.cast dtype (T.zeros shape))
+
+-- The text tokens of a batch of captions: `ids` (batch, max tokens), padded
+-- after each caption's `lengths` real ones, to (batch, longest, dim) in the
+-- encoder's dtype, without gradients. The captions are sorted by length and
+-- encoded in `chunks` groups, each cut to its longest.
+fun encode enc (ids : Tensor) (lengths : [Int]) =
+  T.noGrad (\() ->
+    let q = enc.qwen in
+    let b = V.length lengths in
+    let longest = max 1 (V.foldl max 0 lengths) in
+    let order = V.map snd (Sort.sortOn (\(l, i) -> (0 - l, i)) (V.zip lengths (V.range 0 b))) in
+    let size = (b + enc.settings.chunks - 1) / max 1 enc.settings.chunks in
+    let groups = V.filter (\g -> not (V.isEmpty g)) (V.map (\k -> V.slice order (k * size) (min b ((k + 1) * size))) (V.range 0 (max 1 enc.settings.chunks))) in
+    let parts =
+      V.map
+        (\group ->
+          let n = V.length group in
+          let reach = max 1 (V.foldl (\m i -> max m (V.getOr 0 lengths i)) 0 group) in
+          let index = T.to (T.device ids) (T.fromInts [n] group) in
+          let h = hidden enc (T.narrow 1 0 reach (T.indexSelect 0 index ids)) in
+          if reach < longest then T.cat 1 [h, zerosOn q.device q.dtype [n, longest - reach, enc.dim]] else h)
+        groups
+    in
+    -- Back to the batch's order: row j of the sorted states is caption order[j].
+    let inverse = V.map snd (Sort.sortOn fst (V.zip order (V.range 0 b))) in
+    T.indexSelect 0 (T.to q.device (T.fromInts [b] inverse)) (T.cat 0 parts))
+
+-- Which of the (batch, longest) text positions are real tokens, as `Bool`.
+fun maskOf (lengths : Tensor) (longest : Int) =
+  let device = T.device lengths in
+  let positions = T.to device (T.reshape [1, longest] (T.arange 0 longest)) in
+  T.lt positions (T.unsqueeze 1 lengths)
+
+-- A caption's ids padded to `max` with the end-of-text token, and its length.
+fun tokenize tok (limit : Int) (text : String) =
+  let ids = V.take (Bpe.encode tok text) limit in
+  (V.concat [ids, V.replicate (limit - V.length ids) (Bpe.tokenId tok "<|endoftext|>")], max 1 (V.length ids))
+
+-- --- a tiny random Qwen2, for CPU runs ---------------------------------------
+
+-- A Qwen2 with random weights in `dir`: `config.json` and `model.safetensors`
+-- under the published names, with Qwen2.5's vocabulary size, so the real
+-- tokenizer's ids index it. For proving the pipeline on a CPU only.
+fun writeRandom (dir : String) (vocab : Int) (dim : Int) (layers : Int) (heads : Int) (kvHeads : Int) (hidden : Int) =
+  let _ = St.ok (createDirAll dir) in
+  let headSize = dim / heads in
+  let config =
+    Json.jObject [
+      ("architectures", Json.jArray [Json.jString "Qwen2ForCausalLM"]),
+      ("model_type", Json.jString "qwen2"),
+      ("hidden_size", Json.jInt dim),
+      ("intermediate_size", Json.jInt hidden),
+      ("num_hidden_layers", Json.jInt layers),
+      ("num_attention_heads", Json.jInt heads),
+      ("num_key_value_heads", Json.jInt kvHeads),
+      ("rms_norm_eps", Json.Json.Float 0.000001),
+      ("rope_theta", Json.Json.Float 1000000.0),
+      ("vocab_size", Json.jInt vocab),
+      ("tie_word_embeddings", Json.jBool True),
+      ("use_sliding_window", Json.jBool False)
+    ]
+  in
+  let _ = St.ok (writeString ("${dir}/config.json", Json.renderIndented config)) in
+  T.run (\() ->
+    T.scope (\() ->
+      let normal = \(shape : [Int]) -> T.mulScalar 0.05 (T.randn shape) in
+      let layer =
+        \i ->
+          V.map (\(n, t) -> ("model.layers.${i}.${n}", t)) [
+            ("input_layernorm.weight", T.ones [dim]),
+            ("self_attn.q_proj.weight", normal [heads * headSize, dim]),
+            ("self_attn.q_proj.bias", normal [heads * headSize]),
+            ("self_attn.k_proj.weight", normal [kvHeads * headSize, dim]),
+            ("self_attn.k_proj.bias", normal [kvHeads * headSize]),
+            ("self_attn.v_proj.weight", normal [kvHeads * headSize, dim]),
+            ("self_attn.v_proj.bias", normal [kvHeads * headSize]),
+            ("self_attn.o_proj.weight", normal [dim, heads * headSize]),
+            ("post_attention_layernorm.weight", T.ones [dim]),
+            ("mlp.gate_proj.weight", normal [hidden, dim]),
+            ("mlp.up_proj.weight", normal [hidden, dim]),
+            ("mlp.down_proj.weight", normal [dim, hidden])
+          ]
+      in
+      T.saveWeights "${dir}/model.safetensors" (V.concat [
+        [("model.embed_tokens.weight", T.randn [vocab, dim])],
+        V.concatMap layer (V.range 0 layers),
+        [("model.norm.weight", T.ones [dim])]
+      ])))
+
+-- `key=value` options.
+fun option (options : [String]) (key : String) (fallback : Int) =
+  match V.find (\o -> S.startsWith "${key}=" o) options with
+  | Just o -> (match S.toInt (S.drop o (S.byteLength key + 1)) with | Just n -> n | None -> fallback)
+  | None -> fallback
+
+-- `text-model <dir> [vocab=151936] [dim=64] [layers=2] [heads=4] [kv=2] [hidden=128]`
+fun randomCommand (args : [String]) =
+  let dir = V.getOr "" args 0 in
+  let o = V.drop args 1 in
+  if S.isEmpty dir then println "usage: text-model <dir> [vocab=151936] [dim=64] [layers=2] [heads=4] [kv=2] [hidden=128]"
+  else
+    let _ = writeRandom dir (option o "vocab" 151936) (option o "dim" 64) (option o "layers" 2) (option o "heads" 4) (option o "kv" 2) (option o "hidden" 128) in
+    println "a random Qwen2 in ${dir}"
+
+-- `text-check <model dir> <prompt>`: the model's five likeliest next tokens
+-- after the prompt, from the full model and its tied embeddings: a check that
+-- real weights load and run ("The capital of France is" -> " Paris").
+fun checkCommand (args : [String]) =
+  let dir = V.getOr "" args 0 in
+  let prompt = V.getOr "The capital of France is" args 1 in
+  let tok = Bpe.load dir in
+  let ids = Bpe.encode tok prompt in
+  T.run (\() ->
+    T.scope (\() ->
+      let device = T.defaultDevice () in
+      let dtype = if device == Device.Cuda then Dtype.BFloat16 else Dtype.Float32 in
+      let enc = load (settingsOf (J.parse "{\"model\": ${Json.render (Json.jString dir)}, \"layers\": 0}")) dtype device in
+      let h = T.noGrad (\() -> hidden enc (T.fromInts [1, V.length ids] ids)) in
+      let last = T.cast Dtype.Float32 (T.narrow 1 (V.length ids - 1) 1 h) in
+      let logits = T.matmul (T.reshape [1, enc.dim] last) (T.transpose 0 1 (T.cast Dtype.Float32 enc.qwen.embed)) in
+      let top = T.toInts (T.topkIndices 5 1 logits) in
+      let byId = V.fromList (H.toList tok.vocab) in
+      let name = \id -> match V.find (\(_, i) -> i == id) byId with | Just (t, _) -> t | None -> "#${id}" in
+      let values = T.toFloats (T.narrow 2 0 6 last) in
+      let _ = println "last token's final hidden state, first six values: ${values}" in
+      println "${prompt} -> ${V.map name top} (Ġ is a space)"))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+@test fun readsQwen25Config () =
+  let c = QwenText.configOf (J.load "tests/fixtures/qwen2/qwen2.5-1.5b-config.json") in
+  assertEq
+    (c.dim, c.hidden, c.layers, c.heads, c.kvHeads, c.headSize, c.eps, c.theta, c.sections)
+    (1536, 8960, 28, 12, 2, 128, 0.000001, 1000000.0, [64, 0, 0])
+    "Qwen2.5-1.5B's shape, with 1-D rope"
+
+def scratch = "target/test-text-encoder"
+
+-- Encoding a batch in length-sorted chunks gives each caption the states it
+-- has alone, whatever the padding after it.
+@test fun chunkedEncodingMatchesOneByOne () =
+  let got =
+    toResult (\() ->
+      let dir = "${scratch}-chunks" in
+      let _ = writeRandom dir 300 32 2 4 2 48 in
+      T.run (\() ->
+        T.scope (\() ->
+          let enc = load (settingsOf (J.parse "{\"model\": \"${dir}\", \"layers\": 0, \"chunks\": 2}")) Dtype.Float32 Device.Cpu in
+          let rows = [[5, 6, 7, 0, 0, 0], [9, 0, 0, 0, 0, 0], [1, 2, 3, 4, 5, 6], [7, 8, 0, 0, 0, 0]] in
+          let lengths = [3, 1, 6, 2] in
+          let states = encode enc (T.fromInts [4, 6] (V.concat rows)) lengths in
+          let alone =
+            V.map
+              (\(row, n) ->
+                let h = T.noGrad (\() -> hidden enc (T.fromInts [1, n] (V.take row n))) in
+                T.allclose 0.0001 (T.narrow 1 0 n (T.narrow 0 0 1 h)) h)
+              (V.zip rows lengths)
+          in
+          let each =
+            V.map
+              (\(i, (row, n)) ->
+                let mine = T.narrow 1 0 n (T.narrow 0 i 1 states) in
+                T.allclose 0.0001 mine (T.noGrad (\() -> hidden enc (T.fromInts [1, n] (V.take row n)))))
+              (V.zip (V.range 0 4) (V.zip rows lengths))
+          in
+          let mask = T.toInts (T.cast Dtype.Int64 (maskOf (T.fromInts [4] lengths) 6)) in
+          (T.shape states, alone, each, V.take mask 6))))
+  in
+  assertEq got (Ok ([4, 6, 32], [True, True, True, True], [True, True, True, True], [1, 1, 1, 0, 0, 0])) "each caption's own states, in the batch's order"
+
+@test fun fewerLayersAreUsed () =
+  let got =
+    toResult (\() ->
+      let dir = "${scratch}-layers" in
+      let _ = writeRandom dir 300 32 2 4 2 48 in
+      T.run (\() ->
+        T.scope (\() ->
+          let one = load (settingsOf (J.parse "{\"model\": \"${dir}\", \"layers\": 1}")) Dtype.Float32 Device.Cpu in
+          let all = load (settingsOf (J.parse "{\"model\": \"${dir}\", \"layers\": 0}")) Dtype.Float32 Device.Cpu in
+          let ids = T.fromInts [1, 3] [3, 4, 5] in
+          let h1 = T.noGrad (\() -> hidden one ids) in
+          let h2 = T.noGrad (\() -> hidden all ids) in
+          -- RMS-normalized without a scale: every vector's mean square is 1.
+          let ms = T.toFloats (T.meanDim 2 (T.mul h1 h1)) in
+          ((one.used, all.used), V.all (\x -> x > 0.999 and x < 1.001) ms, T.allclose 0.001 h1 h2))))
+  in assertEq got (Ok ((1, 2), True, False)) "one block, unit RMS, not the full model's states"

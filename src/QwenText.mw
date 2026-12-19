@@ -78,7 +78,16 @@ fun configOf json =
                 | None -> None)
           None
           ["rope_scaling", "rope_parameters"]
-        |> (\found -> match found with | Just xs -> xs | None -> [16, 24, 24]),
+        -- Qwen2.5-VL always names its sections. A plain Qwen2 (Qwen2.5-1.5B,
+        -- `model_type` qwen2) has none: its rope is 1-D, every frequency
+        -- turning with the token's index, which is all of them in the first
+        -- section.
+        |> (\found ->
+             match found with
+             | Just xs -> xs
+             | None ->
+                 if J.textOr "" "model_type" text == "qwen2" then [J.intOr (dim / heads) "head_dim" text / 2, 0, 0]
+                 else [16, 24, 24]),
       imageToken = J.intOr 151655 "image_token_id" json
     }
   in
