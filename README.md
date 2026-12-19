@@ -125,6 +125,7 @@ meadow run . -- train configs/smoke-cpu.json                    # a 40-step chec
 meadow run . -- collect configs/collect-openimages.json         # the real dataset (up to ~148k photos)
 meadow run . -- train configs/dit-s-64.json                     # train, or resume a run
 meadow run . -- sample runs/dit-s-64 16 dog "hot air balloon"   # images of named classes
+meadow run . -- rl configs/rl-cpu.json                          # GRPO on a toy reward, from runs/learn-cpu
 meadow run . -- classes data/openimages-128                     # the class names
 ```
 
@@ -169,6 +170,8 @@ hand. From a machine with SSH, `jl ssh <id>` does the same.
 | `learn-cpu.json`           | a small model for 2000 steps on the trial data             |
 | `dit-s-64.json`            | DiT-S (~32M params), 64 px, patch 4: the first GPU run     |
 | `dit-b-128.json`           | DiT-B (~130M params), 128 px, patch 8                      |
+| `rl-cpu.json`              | Flow-GRPO on a toy reward from `learn-cpu`'s EMA, on CPU   |
+| `rl-dit-s-64.json`         | the same from `dit-s-64`'s EMA, on a GPU                   |
 
 ## Layout
 
@@ -181,6 +184,7 @@ hand. From a machine with SSH, `jl ssh <id>` does the same.
 | `src/Dit.mw`            | the diffusion transformer                              |
 | `src/Flow.mw`           | rectified flow: the loss and the sampler               |
 | `src/Train.mw`          | training, checkpoints, sampling a run                  |
+| `src/Grpo.mw`           | RL: SDE sampling with log-probabilities, GRPO update   |
 | `src/Nn.mw`             | tensor helpers MeadowTorch has no single call for      |
 | `src/Safetensors.mw`    | writing `.safetensors` files                           |
 | `src/Images.mw`         | writing PNG grids                                      |

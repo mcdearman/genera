@@ -2,6 +2,7 @@
 --
 --   meadow run . -- collect configs/collect-openimages.json   build the photo dataset
 --   meadow run . -- train configs/dit-s-64.json               train, or resume
+--   meadow run . -- rl configs/rl-cpu.json                    GRPO from a trained run, or resume
 --   meadow run . -- sample <run dir> <count> [class...]       images from a trained run
 --   meadow run . -- classes <dataset dir>                     the classes a dataset has
 --   meadow run . -- tokens <tokenizer dir> <text>             Qwen2 token ids of a text
@@ -21,6 +22,7 @@ mod Categories
 mod Collect
 mod Data
 mod Train
+mod Grpo
 mod Hub
 mod Resample
 mod QwenSchedule
@@ -41,6 +43,7 @@ use Std.Collections.Vector as V
 use Std.String as S
 use Genera.Collect as Collect
 use Genera.Train as Train
+use Genera.Grpo as Grpo
 use Genera.Data as Data
 use Genera.QwenImage as QwenImage
 use Genera.QwenEdit as QwenEdit
@@ -51,11 +54,13 @@ use Std.Time as Time
 
 def usage =
   "usage: meadow run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text> | edit-tasks <dataset dir> <out dir> <count> [seed] | generate <Qwen-Image dir> <out.png> <prompt> [key=value...] | edit <Qwen-Image-Edit dir> <source.png> <out.png> <instruction> [key=value...] | serve <Qwen-Image dir> [port] [key=value...]"
+  "usage: meadow run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | tokens <tokenizer dir> <text> | generate <Qwen-Image dir> <out.png> <prompt> [key=value...]"
 
 fun command (args : [String]) =
   match V.getOr "" args 0 with
   | "collect" -> Collect.collect (V.getOr "" args 1)
   | "train" -> Train.train (V.getOr "" args 1)
+  | "rl" -> Grpo.rl (V.getOr "" args 1)
   | "sample" ->
       Train.sample
         (V.getOr "" args 1)

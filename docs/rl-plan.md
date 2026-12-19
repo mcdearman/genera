@@ -51,6 +51,20 @@ On Genera's own DiT, where a step costs milliseconds:
   preservation task. Pass criterion: reward rises, KL stays bounded, samples
   still look like the class.
 
+**Status (2026-12-19): built and run on CPU** (`src/Grpo.mw`, `meadow run . --
+rl configs/rl-cpu.json`). The SDE is Flow-GRPO's, mapped to Genera's t (the
+derivation is at the top of `Grpo.mw`; its step agrees with Flow-GRPO's code
+to 4e-7), with tests for Euler at zero noise, the ODE's marginals on a
+Gaussian whose velocity is exact, the log-density, advantages, the KL and the
+clipping. From `learn-cpu` (1.3M parameters, 32 px) with the reward "left half
+darker than right", 4 prompts x 8 and 10 SDE steps with guidance 2: the ODE
+samples' reward went from -0.012 to 0.104 in 200 rounds (28% to 59% of images
+meeting it), per-pixel KL steady at about 0.014, the images the same scenes
+with darker left sides. Past that (300 rounds, 0.31, 91%) the scenes give way
+to a dark-left, light-right layout: reward hacking that beta 0.04 does not
+stop. "Bluer images" is hacked within 50 rounds at beta 0.04 and does not move
+at beta 1. `configs/rl-dit-s-64.json` is the same on the GPU checkpoint.
+
 ## 3. Rewards that can be checked automatically
 
 In Meadow, on tensors, each with tests:
