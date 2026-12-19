@@ -197,23 +197,29 @@ fun buildShard settings (out : String) (i : Int) images =
     \(parallel : Int) wanted ->
       let _ = St.ok (writeString ("${dir}/curl.cfg", configOf wanted)) in
       run "curl" [
-        "--parallel", "--parallel-max", show parallel, "--retry", "6", "--retry-delay", "2",
-        "--connect-timeout", "20", "--max-time", "90", "-sfL", "-K", "${dir}/curl.cfg"
+        "--parallel", "--parallel-max", show parallel, "--retry", "4", "--retry-delay", "2",
+        "--connect-timeout", "15", "--max-time", "45", "-sfL", "-K", "${dir}/curl.cfg"
       ]
   in
   let missing = \() -> V.filter (\(id, _, _) -> not (exists "${dir}/${id}.jpg")) images in
-  let _ = fetch settings.parallel images in
+  -- Each stage's time goes in the log, to see where a slow shard spends it.
+  let stage = \(what : String) body -> let (r, ns) = Time.timed body in let _ = say "  shard ${i + 1} ${what}: ${Time.formatNanos ns}" in r in
+  let _ = stage "download" (\() -> fetch settings.parallel images) in
   let _ =
     V.forEach
-      (\_ ->
+      (\pass ->
         let left = missing () in
         if V.isEmpty left then ()
-        else let _ = St.shell "sleep 15" in let _ = fetch (max 4 (settings.parallel / 4)) left in ())
-      [1, 2]
+        else
+          stage "pass ${pass}, ${V.length left} missing" (\() ->
+            let _ = St.shell "sleep 15" in
+            let _ = fetch (max 4 (settings.parallel / 4)) left in
+            ()))
+      [2, 3]
   in
   let _ =
-    St.shell
-      "cd ${q dir} && find . -name '*.jpg' -print0 | xargs -0 -r -P ${settings.converters} -n 16 mogrify -define jpeg:size=${2 * s}x${2 * s} -auto-orient -resize ${s}x${s}^ -gravity center -extent ${s}x${s} -strip -colorspace sRGB -type TrueColor -depth 8 -format rgb 2>/dev/null; true"
+    stage "convert" (\() -> St.shell
+      "cd ${q dir} && find . -name '*.jpg' -print0 | xargs -0 -r -P ${settings.converters} -n 16 mogrify -define jpeg:size=${2 * s}x${2 * s} -auto-orient -resize ${s}x${s}^ -gravity center -extent ${s}x${s} -strip -colorspace sRGB -type TrueColor -depth 8 -format rgb 2>/dev/null; true")
   in
   let bytes = s * s * 3 in
   let good =
