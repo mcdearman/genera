@@ -19,8 +19,9 @@
 -- VAE, in `samples/` (the prompts in `samples/prompts.txt`, in grid order),
 -- and `checkpoint.safetensors` (`saveWeights`: `step`, `model.*`, `ema.*`).
 -- Running the config again resumes. MeadowTorch cannot save AdamW's moments
--- yet, so a resumed run starts them afresh, with a short warmup
--- (`resume_warmup`) so the first steps' sign-like updates stay small.
+-- before MeadowTorch 0.13; a checkpoint without it resumes with them afresh
+-- and a short warmup (`resume_warmup`) so the first steps' sign-like updates
+-- stay small.
 
 use Std.Exn (raise)
 use Std.Json as Json
@@ -88,13 +89,28 @@ fun mixed (on : Bool) (device : Device) body =
 
 fun checkpointPath (dir : String) = "${dir}/checkpoint.safetensors"
 
-fun saveCheckpoint (dir : String) (step : Int) model ema =
+-- The weights, their EMA, and AdamW's state (`optimizer.<i>.<field>`), so a
+-- resumed run carries on with its moments.
+fun saveCheckpoint (dir : String) (step : Int) model ema optimizer =
   T.noGrad (\() ->
-    T.saveWeights (checkpointPath dir) (V.concat [
-      [("step", T.fromInts [1] [step])],
-      V.map (\(n, t) -> ("model.${n}", t)) (LatentDit.parameters model),
-      V.map (\(n, t) -> ("ema.${n}", t)) (LatentDit.parameters ema)
-    ]))
+    T.scope (\() ->
+      T.saveWeights (checkpointPath dir) (V.concat [
+        [("step", T.fromInts [1] [step])],
+        V.map (\(n, t) -> ("model.${n}", t)) (LatentDit.parameters model),
+        V.map (\(n, t) -> ("ema.${n}", t)) (LatentDit.parameters ema),
+        T.optimizerState optimizer
+      ])))
+
+-- Whether the checkpoint at `path` holds optimizer state; and load it.
+fun restoreOptimizer (path : String) optimizer =
+  let w = T.openWeights path in
+  let names = V.filter (\n -> S.startsWith "optimizer." n) (T.weightNames w) in
+  let _ =
+    if V.isEmpty names then ()
+    else T.scope (\() -> T.loadOptimizerState optimizer (V.map (\n -> (n, T.storedWeight w n)) names))
+  in
+  let _ = T.closeWeights w in
+  not (V.isEmpty names)
 
 fun checkpointStep (path : String) =
   let w = T.openWeights path in
@@ -173,12 +189,15 @@ fun train (configPath : String) =
       let params = V.map snd (LatentDit.parameters model) in
       let pairs = V.zip (V.map snd (LatentDit.parameters ema)) params in
       let optimizer = T.adamw settings.lr settings.weightDecay params in
+      let restored = resumed and restoreOptimizer path optimizer in
       let _ =
         println
-          "${run.name}: ${LatentDit.parameterCount model} parameters on ${device:?}; ${ds.count} images in ${ds.shards} shards, ${ds.narratives} narratives, loaded in ${Time.formatNanos loading}; text: ${enc.used} of ${enc.total} layers, width ${enc.dim}${if resumed then "; resuming at step ${start}" else ""}"
+          "${run.name}: ${LatentDit.parameterCount model} parameters on ${device:?}; ${ds.count} images in ${ds.shards} shards, ${ds.narratives} narratives, loaded in ${Time.formatNanos loading}; text: ${enc.used} of ${enc.total} layers, width ${enc.dim}${if resumed then "; resuming at step ${start}${if restored then " with the optimizer's state" else ", optimizer afresh"}" else ""}"
       in
       let (sampleText, sampleMask) = encodePrompts enc tok run.prompts in
-      let warmup = if resumed then settings.resumeWarmup else settings.warmup in
+      -- A resume with the optimizer's state goes on at full rate; one without
+      -- it (an older checkpoint) warms up again briefly.
+      let warmup = if restored then 0 else if resumed then settings.resumeWarmup else settings.warmup in
       let micro = if settings.microBatch > 0 and settings.microBatch < settings.batch then settings.microBatch else settings.batch in
       let pieces = settings.batch / micro in
       let _ = if pieces * micro != settings.batch then raise "micro_batch ${micro} does not divide batch ${settings.batch}" else () in
@@ -234,7 +253,7 @@ fun train (configPath : String) =
           in
           let _ =
             if done % settings.checkpointEvery == 0 or done == settings.steps then
-              let (_, ns) = Time.timed (\() -> saveCheckpoint dir done model ema) in
+              let (_, ns) = Time.timed (\() -> saveCheckpoint dir done model ema optimizer) in
               println "checkpoint at step ${done} (${Time.formatNanos ns})"
             else ()
           in
@@ -324,10 +343,23 @@ use Std.Exn (toResult)
           let model = LatentDit.create config Device.Cpu in
           let _ = V.forEach (\(_, p) -> T.addInPlace 0.1 (T.randn (T.shape p)) p) (LatentDit.parameters model) in
           let ema = LatentDit.copy model in
-          let _ = saveCheckpoint dir 1234 model ema in
+          -- One AdamW step, so the optimizer has moments to save.
+          let params = V.map snd (LatentDit.parameters model) in
+          let optimizer = T.adamw 0.001 0.0 params in
+          let _ = T.backward (V.foldl (\acc p -> T.add acc (T.sum (T.mul p p))) (T.scalar 0.0) params) in
+          let _ = T.step optimizer in
+          let _ = if exists (checkpointPath dir) then removeFile (checkpointPath dir) else Ok () in
+          let _ = saveCheckpoint dir 1234 model ema optimizer in
           let back = loadWeights (checkpointPath dir) "model." True (LatentDit.create config Device.Cpu) in
           let same =
             V.all (\((_, a), (_, b)) -> T.allclose 0.0 a b) (V.zip (LatentDit.parameters model) (LatentDit.parameters back))
           in
-          (checkpointStep (checkpointPath dir), same, T.requiresGrad back.outW))))
-  in assertEq got (Ok (1234, True, True)) "the step and every weight come back"
+          let fresh = T.adamw 0.001 0.0 (V.map snd (LatentDit.parameters back)) in
+          let restored = restoreOptimizer (checkpointPath dir) fresh in
+          let moments =
+            V.all
+              (\((n, a), (m, b)) -> n == m and T.allclose 0.0 a b)
+              (V.zip (T.optimizerState optimizer) (T.optimizerState fresh))
+          in
+          (checkpointStep (checkpointPath dir), same, T.requiresGrad back.outW, restored, moments, V.length (T.optimizerState fresh) > 0))))
+  in assertEq got (Ok (1234, True, True, True, True, True)) "the step, every weight and the optimizer's moments come back"
