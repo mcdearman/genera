@@ -47,7 +47,11 @@
 -- with keys steps (50), cfg (4.0), seed (0), negative (" "), area (1048576,
 -- the working size's area in pixels), width and height (the output's;
 -- default the working size), and dump (a .safetensors file to write the text
--- states `cond`, `uncond` and the packed source latents `image_latents` to). The weights directory is a local copy of
+-- states `cond`, `uncond` and the packed source latents `image_latents` to,
+-- and, beside it, the text encoder's inputs and inner states: see
+-- `dumpTextParts`, and the first step's inputs and predictions in
+-- <stem>-dit.safetensors), vision32 (with dump: also run the vision tower in
+-- float32) and dtype (auto: bfloat16 on a GPU, float32 on the CPU). The weights directory is a local copy of
 -- Qwen/Qwen-Image-Edit (`processor/`, `text_encoder/`, `transformer/`, `vae/`,
 -- `scheduler/`).
 
@@ -137,7 +141,9 @@ fun settingsOf (options : [String]) =
     area = int "area" 1048576,
     width = int "width" 0,
     height = int "height" 0,
-    dump = value "dump" ""
+    dump = value "dump" "",
+    vision32 = value "vision32" "0" == "1",
+    dtype = value "dtype" "auto"
   }
 
 fun say (line : String) = println "edit: ${line}"
@@ -147,11 +153,66 @@ fun timed (what : String) body =
   let _ = say "${what} (${Time.formatNanos ns})" in
   result
 
+-- `dump`'s path without `.safetensors`, for the files written beside it.
+fun dumpStem (dump : String) =
+  if S.endsWith ".safetensors" dump then S.take dump (S.byteLength dump - 12) else dump
+
+-- The text encoder's layers whose output `dump` keeps: the first two, the
+-- middle one and the one before the last.
+fun tappedLayers (layers : Int) = V.filter (\i -> i < layers) [0, 1, layers / 2 - 1, layers - 2]
+
+-- For `dump=<parts>`: writes <parts minus .safetensors>-text.safetensors
+-- with what the text encoder sees and makes for the instruction, so a run on
+-- real weights can be compared with transformers step by step
+-- (`tools/parity/qwen_edit_gpu_compare.py`): the processor's `pixels`, the
+-- `grid` (gridH, gridW), the vision tower's `image_embeds` (and, with
+-- `vision32=1`, `image_embeds_f32` from the tower in float32), the
+-- `input_ids`, and the hidden states of the whole templated prompt after the
+-- image is spliced in (`embeds`), after the tapped layers (`layer{i}`), and
+-- after the final norm (`final`).
+fun dumpTextParts settings (dir : String) (dtype : Dtype) (device : Device) text tok (pixels : Tensor) (grid : (Int, Int)) (image : Tensor) (units : (Int, Int)) (instruction : String) =
+  T.scope (\() ->
+    let (rows, columns) = units in
+    let ids = promptIds tok text.config.imageToken (rows * columns) instruction in
+    let copy = \(t : Tensor) -> T.to Device.Cpu (T.cast Dtype.Float32 t) in
+    let (final, taps) =
+      T.noGrad (\() -> QwenText.forwardWithImageTaps text ids image units (tappedLayers text.config.layers))
+    in
+    let f32 =
+      if settings.vision32 then
+        T.scope (\() ->
+          let vision = QwenVision.load "${dir}/text_encoder" Dtype.Float32 device in
+          [("image_embeds_f32", T.keep (copy (QwenVision.forward vision pixels grid)))])
+      else []
+    in
+    let (gridH, gridW) = grid in
+    let path = "${dumpStem settings.dump}-text.safetensors" in
+    let _ =
+      T.saveWeights path
+        (V.concat [
+          [
+            ("pixels", copy pixels),
+            ("grid", T.fromInts [2] [gridH, gridW]),
+            ("image_embeds", copy image),
+            ("input_ids", T.fromInts [V.length ids] ids)
+          ],
+          f32,
+          taps,
+          [("final", copy final)]
+        ])
+    in
+    say "text parts written to ${path}")
+
 -- The edit of `source` (3, H, W), 8-bit values, by `instruction`: an image
 -- (1, 3, height, width) in [-1, 1] on the CPU.
 fun edit (dir : String) (source : Tensor) (instruction : String) settings =
   let device = T.defaultDevice () in
-  let dtype = if device == Device.Cpu then Dtype.Float32 else Dtype.BFloat16 in
+  let dtype =
+    match settings.dtype with
+    | "bfloat16" -> Dtype.BFloat16
+    | "float32" -> Dtype.Float32
+    | _ -> if device == Device.Cpu then Dtype.Float32 else Dtype.BFloat16
+  in
   let guided = settings.cfg > 1.0 in
   let (workW, workH) = workingSize settings.area (toFloat (T.size source 2) / toFloat (T.size source 1)) in
   let width = (if settings.width > 0 then settings.width else workW) / 16 * 16 in
@@ -176,6 +237,7 @@ fun edit (dir : String) (source : Tensor) (instruction : String) settings =
           T.keep (timed "image encoded" (\() -> QwenVision.forward vision pixels grid)))
       in
       let text = timed "text encoder loaded" (\() -> QwenText.load "${dir}/text_encoder" dtype device) in
+      let _ = if settings.dump == "" then () else dumpTextParts settings dir dtype device text tok pixels grid image units instruction in
       let c = encodePrompt text tok image units instruction in
       let _ = say "prompt: ${T.size c 1} tokens, ${fst units * snd units} of them the image's" in
       let u = if guided then encodePrompt text tok image units settings.negative else c in
@@ -196,10 +258,10 @@ fun edit (dir : String) (source : Tensor) (instruction : String) settings =
   let _ =
     if settings.dump == "" then ()
     else
-      St.save settings.dump [] [
-        ("cond", T.cast Dtype.Float32 cond),
-        ("uncond", T.cast Dtype.Float32 uncond),
-        ("image_latents", T.cast Dtype.Float32 imageLatents)
+      T.saveWeights settings.dump [
+        ("cond", T.to Device.Cpu (T.cast Dtype.Float32 cond)),
+        ("uncond", T.to Device.Cpu (T.cast Dtype.Float32 uncond)),
+        ("image_latents", T.to Device.Cpu (T.cast Dtype.Float32 imageLatents))
       ]
   in
   let scheduler = Schedule.settingsOf (J.load "${dir}/scheduler/scheduler_config.json") in
@@ -221,8 +283,23 @@ fun edit (dir : String) (source : Tensor) (instruction : String) settings =
             let input = T.cat 1 [z, imageLatents] in
             let predict = \ropes states -> T.narrow 1 0 noiseTokens (QwenDit.forwardWith dit ropes input states t) in
             let v = predict condRope cond in
-            let velocity = if guided then Schedule.guide settings.cfg v (predict uncondRope uncond) else v in
-            T.keep (T.cast dtype (Schedule.step sigma next (T.cast Dtype.Float32 velocity) (T.cast Dtype.Float32 z))))
+            let vu = if guided then predict uncondRope uncond else v in
+            let velocity = if guided then Schedule.guide settings.cfg v vu else v in
+            let after = T.cast dtype (Schedule.step sigma next (T.cast Dtype.Float32 velocity) (T.cast Dtype.Float32 z)) in
+            let _ =
+              if settings.dump == "" or i != 0 then ()
+              else
+                let copy = \(x : Tensor) -> T.to Device.Cpu (T.cast Dtype.Float32 x) in
+                let path = "${dumpStem settings.dump}-dit.safetensors" in
+                let _ =
+                  T.saveWeights path [
+                    ("latents", copy z), ("timestep", copy t), ("sigmas", T.fromFloats [V.length sigmas] sigmas),
+                    ("shapes", T.fromInts [2, 3] (V.concatMap (\(f, h, w) -> [f, h, w]) shapes)),
+                    ("velocity_cond", copy v), ("velocity_uncond", copy vu), ("velocity", copy velocity), ("next", copy after)
+                  ]
+                in say "first step written to ${path}"
+            in
+            T.keep after)
       in
       let final =
         timed "${settings.steps} steps"
@@ -241,7 +318,7 @@ fun command (args : [String]) =
   let out = V.getOr "" args 2 in
   let instruction = V.getOr "" args 3 in
   if dir == "" or sourcePath == "" or out == "" or instruction == "" then
-    println "usage: meadow run . -- edit <weights dir> <source.png> <out.png> <instruction> [steps=50] [cfg=4.0] [seed=0] [negative=...] [area=1048576] [width=...] [height=...] [dump=parts.safetensors]"
+    println "usage: meadow run . -- edit <weights dir> <source.png> <out.png> <instruction> [steps=50] [cfg=4.0] [seed=0] [negative=...] [area=1048576] [width=...] [height=...] [dump=parts.safetensors] [vision32=1] [dtype=auto|float32|bfloat16]"
   else
     let settings = settingsOf (V.drop args 4) in
     T.run (\() ->

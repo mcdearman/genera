@@ -270,6 +270,13 @@ fun forward model (ids : Tensor) =
 -- are replaced by the image's, in order, and they get 3-D positions
 -- (`imagePositions`), as Qwen2.5-VL's forward does with `pixel_values`.
 fun forwardWithImage model (ids : [Int]) (image : Tensor) (grid : (Int, Int)) =
+  fst (forwardWithImageTaps model ids image grid [])
+
+-- `forwardWithImage`, also answering, for checking against the reference,
+-- the hidden states (1, tokens, dim) after the image is spliced in
+-- ("embeds") and after each layer in `taps` ("layer{i}"), as float32 on the
+-- CPU.
+fun forwardWithImageTaps model (ids : [Int]) (image : Tensor) (grid : (Int, Int)) (taps : [Int]) =
   let (rows, columns) = grid in
   let count = V.length ids in
   let imageToken = model.config.imageToken in
@@ -290,7 +297,15 @@ fun forwardWithImage model (ids : [Int]) (image : Tensor) (grid : (Int, Int)) =
         T.narrow 1 (start + length) (count - start - length) embedded
       ]
     in
-    rmsNorm model.config.eps model.norm (V.foldl (block model cos sin) x model.layers)
+    let copy = \(t : Tensor) -> T.to Device.Cpu (T.cast Dtype.Float32 t) in
+    let first = if V.isEmpty taps then [] else [("embeds", copy x)] in
+    let step =
+      \(h, saved) (i, layer) ->
+        let next = block model cos sin h layer in
+        (next, if V.any (\j -> j == i) taps then V.pushBack saved ("layer${i}", copy next) else saved)
+    in
+    let (last, saved) = V.foldl step (x, first) (V.zip (V.range 0 (V.length model.layers)) model.layers) in
+    (rmsNorm model.config.eps model.norm last, saved)
 
 -- --- prompts -----------------------------------------------------------------
 
