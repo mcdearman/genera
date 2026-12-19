@@ -27,3 +27,4 @@ look-5 now date; ls --time-style=+%H:%M:%S -la data/openimages-boxable-128 | tai
 look-6 now git log --oneline -3; grep -n "head -c" src/Safetensors.mw; date; ls --time-style=+%H:%M:%S -la data/openimages-boxable-128 | tail -2; ps -eo etime,pcpu,rss,args | grep "[m]eadow run . -- collect"; for d in data/openimages-boxable-128/tmp-*; do echo "$d jpg=$(ls $d | grep -c jpg$) rgb=$(ls $d | grep -c rgb$) $(ls $d | grep -v -E "jpg|rgb" | tr "\n" " ")"; done
 stop-train-0 now tmux kill-session -t now-train-0; sleep 2; ps -eo args | grep -c "[m]eadow run . -- train"
 final-1 now until [ -f /home/jobs/train-1.exit ]; do sleep 20; done; cat /home/jobs/train-1.exit; meadow run . -- sample runs/dit-s-64 32 dog cat horse "hot air balloon" pizza strawberry sailboat "palm tree"; meadow run . -- sample runs/dit-s-64 32
+final-2 now meadow run . -- sample runs/dit-s-64 32 Dog Cat Horse Balloon Pizza Strawberry Sailboat "Palm tree" && meadow run . -- sample runs/dit-s-64 32
