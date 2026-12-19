@@ -81,3 +81,10 @@ Two routes, in this order:
 
 Scenes come from composing objects in a layout the model generates, then
 rendering them. Editing a scene is stage 4 applied to its renders and layout.
+
+## 6. Reinforcement learning for editing
+
+Once stages 4 and 5 can make edits some of the time, RL teaches the model to
+make the edit the user asked for: attempts rendered in Mira, checkable rewards
+first, and a vision judge whose written critiques decide which part of an edit
+gets the credit. [docs/rl-editing.md](docs/rl-editing.md) has the strategy.
