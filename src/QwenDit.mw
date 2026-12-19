@@ -13,7 +13,10 @@
 -- kept, modulated once more and projected to the velocity of each patch.
 --
 -- Positions are rotary in three axes (frame, row, column), 16 + 56 + 56 of a
--- head's 128 dimensions. Rows and columns are centred: an image h patches
+-- head's 128 dimensions. For editing (Qwen-Image-Edit) the image tokens are
+-- the output's followed by the source image's latents, and the source sits
+-- one frame on (`ropeFor`); nothing else changes, and the caller keeps only
+-- the output's part of the prediction. Rows and columns are centred: an image h patches
 -- high has rows -(h - h/2) .. h/2 - 1, so a larger image extends the grid
 -- outwards instead of stretching it. Text token j sits at position
 -- max(h/2, w/2) + j on all three axes, just past the image. As in diffusers,
@@ -237,12 +240,16 @@ fun timeEmbedding model (t : Tensor) =
 
 -- --- rotary positions --------------------------------------------------------
 
--- The rotation tables of an image of `frames` x `height` x `width` patches
--- followed by `textLength` text tokens: cos and sin of each token's angles,
--- (tokens, 1, headDim / 2) in float32, for the image and for the text.
--- Compute once per image size and text length, and pass to `forwardWith`.
-fun rope model (imageShape : (Int, Int, Int)) (textLength : Int) =
-  let (frames, height, width) = imageShape in
+-- The rotation tables of the image tokens of `images`, a list of (frames,
+-- height, width) in patches whose tokens follow one another (the image
+-- being made, then, when editing, the source image), followed by
+-- `textLength` text tokens: cos and sin of each token's angles, (tokens, 1,
+-- headDim / 2) in float32, for the image tokens and for the text. Image k's
+-- frames are at frame positions k, k + 1, ..., as diffusers' `QwenEmbedRope`
+-- places them, so the source image of an edit is one frame on from the
+-- output; the text starts past the largest max(height/2, width/2). Compute
+-- once per shapes and text length, and pass to `forwardWith`.
+fun ropeFor model (images : [(Int, Int, Int)]) (textLength : Int) =
   let config = model.config in
   let device = model.device in
   -- Axis a turns pair i by position / theta^(2i / dims[a]).
@@ -267,21 +274,26 @@ fun rope model (imageShape : (Int, Int, Int)) (textLength : Int) =
       ]
   in
   -- Centred rows and columns: -(n - n/2) .. n/2 - 1.
-  let image =
-    V.concatMap
-      (\f ->
-        V.concatMap
-          (\r -> V.map (\c -> (f, r - (height - height / 2), c - (width - width / 2))) (V.range 0 width))
-          (V.range 0 height))
-      (V.range 0 frames)
+  let imageOf =
+    \(k : Int) ((frames, height, width) : (Int, Int, Int)) ->
+      V.concatMap
+        (\f ->
+          V.concatMap
+            (\r -> V.map (\c -> (k + f, r - (height - height / 2), c - (width - width / 2))) (V.range 0 width))
+            (V.range 0 height))
+        (V.range 0 frames)
   in
-  let start = if height / 2 > width / 2 then height / 2 else width / 2 in
+  let image = V.concatMap (\(k, shape) -> imageOf k shape) (V.zip (V.range 0 (V.length images)) images) in
+  let start = V.foldl (\m (_, height, width) -> max m (max (height / 2) (width / 2))) 0 images in
   let text = V.map (\j -> (start + j, start + j, start + j)) (V.range 0 textLength) in
   let tables =
     \positions ->
       let angles = T.unsqueeze 1 (anglesOf positions) in
       { cos = T.to device (T.cos angles), sin = T.to device (T.sin angles) }
   in { image = tables image, text = tables text }
+
+-- `ropeFor` one image of `imageShape` = (frames, height, width) patches.
+fun rope model (imageShape : (Int, Int, Int)) (textLength : Int) = ropeFor model [imageShape] textLength
 
 -- Turn `x` (batch, tokens, heads, headDim) by `table`: each consecutive pair
 -- (re, im) times cos + i sin, in float32. (Which values form a pair matters;
@@ -395,6 +407,19 @@ fun forward model (latents : Tensor) (textStates : Tensor) (timestep : Tensor) (
       let ropes = rope model imageShape textLength in
       T.keep (forwardWith model ropes latents textStates timestep))
 
+-- `forwardWith` for image tokens made of the images `shapes` (see `ropeFor`),
+-- in order, and `textLength` text tokens (the text's whole length).
+fun forwardImages model (latents : Tensor) (textStates : Tensor) (timestep : Tensor) (shapes : [(Int, Int, Int)]) (textLength : Int) =
+  let tokens = V.foldl (\n (f, h, w) -> n + f * h * w) 0 shapes in
+  if T.size latents 1 != tokens then
+    raise "qwen dit: ${T.size latents 1} latent tokens for images of ${tokens} patches"
+  else if T.size textStates 1 != textLength then
+    raise "qwen dit: text of ${T.size textStates 1} tokens, but textLength ${textLength}; padding masks are not supported"
+  else
+    T.scope (\() ->
+      let ropes = ropeFor model shapes textLength in
+      T.keep (forwardWith model ropes latents textStates timestep))
+
 -- --- tests -------------------------------------------------------------------
 
 use Std.Test (assertEq, assertTrue)
@@ -437,6 +462,24 @@ fun fixtureError (dtype : Dtype) (expected : String) =
 @test fun matchesDiffusersInBfloat16 () =
   let got = toResult (\() -> let (shape, dtype, err) = fixtureError Dtype.BFloat16 "expected_bf16" in (shape, dtype, err < 0.02)) in
   assertEq got (Ok ([2, 24, 64], Dtype.BFloat16, True)) "the velocity diffusers answers in bfloat16, to 2% of its largest value"
+
+-- Edit mode: the output's 4 x 6 patches then a 6 x 8 source image.
+@test fun matchesDiffusersEditing () =
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let model = load "${fixtures}/transformer" Dtype.Float32 Device.Cpu in
+          let w = T.openWeights "${fixtures}/edit_case.safetensors" in
+          let at = \name -> T.weight w name in
+          let out = forwardImages model (at "latents") (at "text") (at "timestep") [(1, 4, 6), (1, 6, 8)] 5 in
+          let want = at "expected" in
+          let _ = T.closeWeights w in
+          let largest = \(t : Tensor) -> T.item (T.amax (T.abs t)) in
+          let relative = largest (T.sub out want) / largest want in
+          let _ = println "qwen dit, editing: max abs error relative to max |expected| ${relative}" in
+          (T.shape out, relative < 0.0001))))
+  in assertEq got (Ok ([2, 72, 64], True)) "diffusers' velocity for both images' tokens, to 1e-4 of its largest value"
 
 @test fun realWeightNamesExist () =
   let dir = "/home/user/refs/qwen-image/transformer" in
