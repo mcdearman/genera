@@ -144,8 +144,7 @@ each workaround is marked where it is used:
   These are composed from existing calls in `Nn.mw`.
 - **Convolutions**, which the latent autoencoder needs (see the roadmap).
 
-Current Meadow (0.5.0-dev) also dropped the `+.`-style float operators that
-MeadowTorch 0.7.0 still uses. Until MeadowTorch has the fix, replace them in
-`../MeadowTorch/src/Lib.mw` with
-`sed -i -E 's/ (\+|-|\*|\/|<|>)\. / \1 /g' src/Lib.mw`.
-`tools/jarvis.sh setup` does this on the GPU instance.
+MeadowTorch 0.8.0 (main since 2026-12-19) has saving weights, the learning
+rate, bf16 autocast, TF32, uint8 and byte transfer, the small ops and
+convolutions. Training already turns on TF32 on CUDA. Moving the workarounds
+above onto 0.8.0's calls comes next.

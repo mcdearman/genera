@@ -47,7 +47,7 @@ setup() {
     cd /home/MeadowTorch && git pull -q
     # Meadow dropped its float operators (`+.`, `<.`, ...); until MeadowTorch's
     # own fix is merged, apply it here. Idempotent.
-    sed -i -E 's/ (\+|-|\*|\/|<|>)\. / \1 /g' src/Lib.mw
+    true  # MeadowTorch main has the float-operator fix since 0.8.0
     LIBTORCH=$(python -c 'import os, torch; print(os.path.dirname(torch.__file__))')
     export LIBTORCH
     PREFIX=/home/.local shim/build.sh install > /home/logs/setup-shim.log 2>&1 ||

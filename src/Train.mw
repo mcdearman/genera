@@ -138,6 +138,8 @@ fun train (configPath : String) =
       let device = deviceOf (J.textOr "auto" "device" config) in
       let dataDevice = deviceOf (J.textOr (J.textOr "auto" "device" config) "data_device" config) in
       let _ = T.manualSeed settings.seed in
+      -- TF32 matrix products on CUDA: several times FP32's speed on an A100.
+      let _ = if device == Device.Cuda then T.setFloat32MatmulPrecision "high" else () in
       let modelConfig = withClasses (Dit.configOf (J.field "model" config)) (V.length (Data.describe (J.text (J.field "data" config))).classes) in
       let ds = Data.load (J.text (J.field "data" config)) modelConfig.imageSize dataDevice in
       let fresh = Dit.create modelConfig device in
