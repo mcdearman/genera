@@ -5,7 +5,7 @@
     "image_size": 128,
     "per_class": 1000,
     "shard_size": 2048,
-    "parallel": 96,
+    "parallel": 48,
     "converters": 24
   }
 }

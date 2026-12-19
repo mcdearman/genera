@@ -1,5 +1,8 @@
 # Jobs for the Jarvis Labs instance (see tools/jarvis.sh). One per line:
-# `<id> <command>`, run once each, in order. Never reuse an id.
+# `<id> <command>`, run once each, in order. Never reuse an id. A `stop` line
+# must come before the job it stops.
 check-1 sh nvidia-smi && meadow --version && meadow test
+stop-1 stop collect-1
 collect-1 collect configs/collect-openimages-large.json
+collect-2 collect configs/collect-openimages-large.json
 train-1 train configs/dit-s-64.json

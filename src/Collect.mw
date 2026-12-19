@@ -164,13 +164,33 @@ fun buildShard settings (out : String) (i : Int) images =
   let _ = St.ok (createDirAll dir) in
   let q = St.quote in
   let s = settings.imageSize in
-  let config =
-    S.join "" (V.map (\(id, _, _) -> "url = \"${imageUrl}/${settings.split}/${id}.jpg\"\noutput = \"${dir}/${id}.jpg\"\n") images)
+  let configOf =
+    \wanted ->
+      S.join "" (V.map (\(id, _, _) -> "url = \"${imageUrl}/${settings.split}/${id}.jpg\"\noutput = \"${dir}/${id}.jpg\"\n") wanted)
   in
-  let _ = St.ok (writeString ("${dir}/curl.cfg", config)) in
-  -- A photo that fails is skipped; curl's own status says only that one did.
+  -- The bucket throttles a busy client (503 Slow Down), and a stalled
+  -- transfer would hold a shard up for minutes: every download has a time
+  -- limit and retries with backoff. Photos still missing after the parallel
+  -- pass get second and third passes at a quarter of the parallelism and a
+  -- pause between them. A photo that fails all of them is skipped; curl's own
+  -- status says only that one did.
+  let fetch =
+    \(parallel : Int) wanted ->
+      let _ = St.ok (writeString ("${dir}/curl.cfg", configOf wanted)) in
+      run "curl" [
+        "--parallel", "--parallel-max", show parallel, "--retry", "6", "--retry-all-errors", "--retry-delay", "2",
+        "--connect-timeout", "20", "--max-time", "90", "-sfL", "-K", "${dir}/curl.cfg"
+      ]
+  in
+  let missing = \() -> V.filter (\(id, _, _) -> not (exists "${dir}/${id}.jpg")) images in
+  let _ = fetch settings.parallel images in
   let _ =
-    run "curl" ["--parallel", "--parallel-max", show settings.parallel, "--retry", "3", "-sfL", "-K", "${dir}/curl.cfg"]
+    V.forEach
+      (\_ ->
+        let left = missing () in
+        if V.isEmpty left then ()
+        else let _ = St.shell "sleep 15" in let _ = fetch (max 4 (settings.parallel / 4)) left in ())
+      [1, 2]
   in
   let _ =
     St.shell
