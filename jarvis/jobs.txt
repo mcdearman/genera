@@ -9,3 +9,4 @@ collect-2 collect configs/collect-openimages-large.json
 look-1 now ps aux | grep -E 'curl|mogrify|meadow' | grep -v grep | head
 collect-3 collect configs/collect-openimages-large.json
 train-1 train configs/dit-s-64.json
+fetch-qwen-1 now pip install -q -U huggingface_hub hf_transfer && HF_HUB_ENABLE_HF_TRANSFER=1 python -c "from huggingface_hub import snapshot_download as s; print(s('Qwen/Qwen-Image', local_dir='/home/hf/Qwen-Image', allow_patterns=['*.json','*.txt','*.safetensors','tokenizer/*','scheduler/*']))" && du -sh /home/hf/Qwen-Image/*
