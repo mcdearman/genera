@@ -1,0 +1,512 @@
+-- Captions: the text-to-image dataset, Open Images photos with captions.
+--
+--   meadow run . -- captions configs/collect-captions-256.json
+--   meadow run . -- tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n]
+--
+-- Captions come from two sources:
+--
+-- - **Localized Narratives** (Pont-Tuset et al. 2020, CC BY 4.0): people
+--   described each of about 500k Open Images training photos aloud while
+--   pointing at it, and the speech was transcribed. All 504,413 photos it
+--   covers are among the 1.74M "boxable" ones Open Images' public bucket
+--   serves (measured 2026-12-19: 507,444 narratives, 3,031 photos with two).
+--   They are long (35 words on average, 93 at the 99th percentile) and
+--   spatial ("at the right side of the image there is a car"). Cleaning is
+--   light (`tools/narratives.pl`): whitespace, and the annotators' openings
+--   such as "In this image we can see", which say nothing about the picture.
+-- - **Label captions**: "a photo of a frisbee, a dog and grass", from Open
+--   Images' human-verified image-level labels (`tools/labels.pl`): an image's
+--   positive labels, rarest first, at most `max_labels` of them. Every image
+--   gets one; training uses them for images without a narrative and, for the
+--   others, a fraction of the time, as augmentation and as practice with
+--   short prompts.
+--
+-- `captions` streams those (the ten narrative files are 16.6 GB, mostly
+-- mouse traces, and the labels 2.7 GB) through perl into `meta/`, joins them
+-- (`tools/join-captions.pl`: every narrated photo, plus `extra` label-only
+-- photos, sorted by id, which is random), then builds shards as `collect`
+-- does, with `Collect.buildShard`: uint8 images, center-cropped to
+-- `image_size`, with their ids. Beside each shard `shard-NNNNN.jsonl` holds
+-- its images' captions, a line per image in the shard's order:
+--
+--   {"id": "...", "narratives": ["..."], "labels": "a photo of ..."}
+--
+-- `tokenize` turns those into `shard-NNNNN.tokens.safetensors` with the text
+-- encoder's tokenizer (`Bpe`), so training never tokenizes. Narratives are
+-- tokenized twice, as written and with left and right swapped, for
+-- horizontally flipped images.
+
+use Std.Exn (raise)
+use Std.Json as Json
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Collections.HashMap as H
+use Std.Sort as Sort
+use Std.Path as Path
+use Std.Time as Time
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Genera.Fields as J
+use Genera.Categories as Categories
+use Genera.Collect as Collect
+use Genera.Safetensors as St
+use Genera.Bpe as Bpe
+
+def narrativesUrl = "https://storage.googleapis.com/localized-narratives/annotations"
+
+fun narrativeFiles (split : String) =
+  if split == "train" then
+    V.map (\i -> "${narrativesUrl}/open_images_train_v6_localized_narratives-0000${i}-of-00010.jsonl") (V.range 0 10)
+  else if split == "validation" then ["${narrativesUrl}/open_images_validation_localized_narratives.jsonl"]
+  else if split == "test" then ["${narrativesUrl}/open_images_test_localized_narratives.jsonl"]
+  else raise "captions: unknown split ${split}"
+
+fun settingsOf json =
+  let split = J.textOr "train" "split" json in
+  {
+    out = J.textOr "data/captions-256" "out" json,
+    split,
+    imageSize = J.intOr 256 "image_size" json,
+    -- At most this many images (0: every one selected).
+    count = J.intOr 0 "count" json,
+    -- Label-only images added to the narrated ones (-1: every one).
+    extra = J.intOr 0 "extra" json,
+    maxLabels = J.intOr 4 "max_labels" json,
+    shardSize = J.intOr 2048 "shard_size" json,
+    parallel = J.intOr 64 "parallel" json,
+    converters = J.intOr 16 "converters" json,
+    shardsPerRun = J.intOr 0 "shards_per_run" json,
+    labels = (Collect.settingsOf (J.parse "{\"split\": \"${split}\"}")).labels
+  }
+
+fun say (line : String) = println "captions: ${line}"
+
+-- --- label phrases -----------------------------------------------------------
+
+-- Names that take no article: masses, and plurals that are not "s"-final.
+def uncounted =
+  [
+    "clothing", "footwear", "furniture", "food", "fast food", "seafood", "ice", "water", "grass", "sky", "snow",
+    "hair", "fur", "text", "sand", "wood", "meat", "tableware", "jewellery", "jewelry", "fashion", "cuisine",
+    "produce", "vegetation", "foliage", "fog", "smoke", "fire", "rain", "sunlight", "light", "darkness", "night",
+    "daytime", "architecture", "art", "graffiti", "music", "nature", "wildlife", "transport", "people", "lighting",
+    "luggage and bags", "kitchenware", "cookware and bakeware", "sports equipment", "musical instrument accessory",
+    "facial hair", "makeup", "mist", "soil", "asphalt", "concrete", "fun", "leisure", "recreation", "advertising",
+    "metal", "paper", "plastic", "atmosphere", "ecosystem", "beauty", "fauna", "flora", "aviation", "hardwood",
+    "winter", "summer", "autumn", "spring", "red", "orange", "yellow", "green", "blue", "purple", "pink", "brown",
+    "black", "white", "grey", "gray", "gold", "silver", "beige", "turquoise", "magenta", "violet", "aqua",
+    "teal", "maroon", "tan", "electric blue"
+  ]
+
+-- Labels about the photograph rather than what is in it: left out of
+-- captions ("-" in `names.tsv`).
+def unpictured =
+  [
+    "close-up", "macro photography", "monochrome", "monochrome photography", "black-and-white", "stock photography",
+    "photography", "snapshot", "font", "pattern", "still life photography", "photograph", "image", "illustration",
+    "design", "rectangle", "circle", "symmetry", "line", "darkness", "event", "fun", "recreation", "leisure", "peace",
+    "icon", "sharing", "happiness", "selfie", "portrait", "self-portrait", "automotive exterior", "automotive design",
+    "vehicle registration plate", "night", "daytime"
+  ]
+
+-- Words in "-ing" that are things, not activities.
+def ingNouns = ["building", "ceiling", "painting", "drawing", "ring", "earring", "wing", "king", "string", "swing", "spring", "railing", "awning", "wedding", "clothing", "footwear", "evening", "morning", "landing", "pudding", "dumpling", "stuffing", "frosting", "icing", "sapling", "lightning", "bowling pin", "parking", "flooring", "siding", "molding", "moulding"]
+
+-- The words a caption uses for an Open Images label: "a dog", "an apple",
+-- "grass", "skiing", "jeans"; "-" for labels that describe the photograph
+-- itself ("close-up").
+fun phraseOf (display : String) =
+  let lower = Categories.toLowerName display in
+  -- "Adapter (Electrical)" -> "adapter"; "human arm" -> "arm".
+  let bare = match S.indexOf " (" lower with | Just at -> S.take lower at | None -> lower in
+  let name = if S.startsWith "human " bare then S.drop bare 6 else bare in
+  let plural =
+    S.endsWith "s" name and not (S.endsWith "ss" name) and not (S.endsWith "us" name) and not (S.endsWith "is" name)
+    and S.byteLength name > 3
+  in
+  let activity = S.endsWith "ing" name and not (V.elem name ingNouns) in
+  if V.elem name unpictured then "-"
+  else if V.elem name uncounted or plural or activity or S.isEmpty name then name
+  else
+    let vowel = V.any (\v -> S.startsWith v name) ["a", "e", "i", "o", "u"] in
+    let soundsLikeYou = V.any (\p -> S.startsWith p name) ["uni", "use", "usu", "uten", "eu", "one", "once"] in
+    let silentH = V.any (\p -> S.startsWith p name) ["hour", "honest", "honou", "heir"] in
+    if (vowel and not soundsLikeYou) or silentH then "an ${name}" else "a ${name}"
+
+-- `label id <TAB> phrase <TAB> curated` for every class in Open Images' class
+-- list, curated being 1 for `Categories.all`.
+fun writeNames (classCsv : String) (path : String) =
+  let ids = Collect.classIds (St.ok (readToString classCsv)) in
+  let curated = V.foldl (\m c -> H.insert c.name () m) H.empty Categories.all in
+  let mark = \name -> match H.lookup name curated with | Just _ -> "1" | None -> "0" in
+  let lines = V.map (\(name, mid) -> "${mid}\t${phraseOf name}\t${mark name}\n") (V.fromList (H.toList ids)) in
+  St.ok (writeString (path, S.concatAll lines))
+
+-- --- selection ---------------------------------------------------------------
+
+fun lineCount (path : String) =
+  match S.toInt (S.trim (St.shell "wc -l < ${St.quote path}")) with
+  | Just n -> n
+  | None -> raise "captions: cannot count the lines of ${path}"
+
+-- Build `meta/selection.jsonl`, each step skipped if its output exists.
+fun select settings (meta : String) =
+  let q = St.quote in
+  let classCsv = "${meta}/classes.csv" in
+  let _ =
+    if exists classCsv then ()
+    else let _ = St.shell "curl -sfL ${q "${Collect.metadataUrl}/oidv7-class-descriptions.csv"} -o ${q classCsv}" in ()
+  in
+  let names = "${meta}/names.tsv" in
+  let _ = if exists names then () else writeNames classCsv names in
+  let available = "${meta}/available.csv" in
+  let _ =
+    if exists available then ()
+    else if settings.split == "train" then
+      let _ = say "listing the downloadable training images" in
+      let _ = St.shell "curl -sfL ${q Collect.boxableUrl} | cut -d, -f1 > ${q "${available}.tmp"} && mv ${q "${available}.tmp"} ${q available}" in ()
+    else St.ok (writeString (available, "-\n"))
+  in
+  -- `-` in the file stands for "every image": the other splits are whole.
+  let availableArg = if settings.split == "train" then q available else "-" in
+  let narratives = "${meta}/narratives.tsv" in
+  let _ =
+    if exists narratives then ()
+    else
+      let _ = St.shell ": > ${q "${narratives}.tmp"}" in
+      let _ =
+        V.forEach
+          (\url ->
+            let (_, ns) = Time.timed (\() ->
+              St.shell "curl -sfL --retry 4 ${q url} | perl tools/narratives.pl ${availableArg} >> ${q "${narratives}.tmp"}")
+            in say "streamed ${Path.fileName url} in ${Time.formatNanos ns}")
+          (narrativeFiles settings.split)
+      in
+      let _ = St.shell "mv ${q "${narratives}.tmp"} ${q narratives}" in
+      say "${lineCount narratives} narratives"
+  in
+  let labels = "${meta}/labels.tsv" in
+  let _ =
+    if exists labels then ()
+    else
+      -- Label captions for the narrated images only, unless label-only
+      -- images are wanted too.
+      let wanted = if settings.extra != 0 then availableArg else q "${meta}/narrated.txt" in
+      let _ = if settings.extra != 0 then "" else St.shell "cut -f1 ${q narratives} | sort -u > ${q "${meta}/narrated.txt"}" in
+      let _ = say "streaming ${settings.labels} for label captions" in
+      let _ =
+        St.shell
+          "curl -sfL --retry 4 ${q settings.labels} | perl tools/labels.pl ${q names} ${wanted} ${settings.maxLabels} ${q "${labels}.work"} > ${q "${labels}.tmp"} && mv ${q "${labels}.tmp"} ${q labels}"
+      in say "${lineCount labels} images with label captions"
+  in
+  let selection = "${meta}/selection.jsonl" in
+  if exists selection then ()
+  else
+    let _ =
+      St.shell
+        "perl tools/join-captions.pl ${q narratives} ${q labels} ${settings.extra} ${settings.count} > ${q "${selection}.tmp"} && mv ${q "${selection}.tmp"} ${q selection}"
+    in say "${lineCount selection} images selected"
+
+-- The image id of a selection line, which `join-captions.pl` writes first.
+fun idOf (line : String) =
+  match Json.parse line with
+  | Ok json -> (match Json.get "id" json with | Just v -> (match Json.asString v with | Just s -> s | None -> "") | None -> "")
+  | Err _ -> ""
+
+-- --- shards ------------------------------------------------------------------
+
+fun captionsName (shard : String) = "${S.take shard (S.byteLength shard - 12)}.jsonl"
+
+fun tokensName (shard : String) = "${S.take shard (S.byteLength shard - 12)}.tokens.safetensors"
+
+fun latentsName (shard : String) = "${S.take shard (S.byteLength shard - 12)}.latents.safetensors"
+
+-- The selection's lines `from` .. `to` - 1.
+fun selectionLines (path : String) (from : Int) (to : Int) =
+  V.filter (\l -> not (S.isEmpty l)) (S.lines (St.shell "sed -n '${from + 1},${to}p' ${St.quote path}"))
+
+fun buildShard settings (out : String) (selection : String) (i : Int) =
+  let lines = selectionLines selection (i * settings.shardSize) ((i + 1) * settings.shardSize) in
+  let byId = V.foldl (\m l -> H.insert (idOf l) l m) H.empty lines in
+  let images = V.map (\l -> (idOf l, 0, "")) lines in
+  let n = Collect.buildShard settings out i images in
+  if n == 0 then 0
+  else
+    let name = Collect.shardName i in
+    -- The shard keeps the images that downloaded and decoded, in order.
+    let ids =
+      match V.find (\(k, _) -> k == "image_ids") (St.metadataOf "${out}/${name}") with
+      | Just (_, s) -> S.split "," s
+      | None -> []
+    in
+    let text = S.concatAll (V.map (\id -> match H.lookup id byId with | Just l -> "${l}\n" | None -> raise "captions: ${id} is not in the selection") ids) in
+    let _ = St.ok (writeString ("${out}/${captionsName name}", text)) in
+    n
+
+fun shardFiles (out : String) =
+  tryReadDir out
+  |> V.map (\p -> Path.fileName p)
+  -- The image shards, not their tokens or latents beside them.
+  |> V.filter (\name -> S.startsWith "shard-" name and S.endsWith ".safetensors" name and V.length (S.split "." name) == 2)
+  |> Sort.sort
+
+fun writeDataset settings (out : String) =
+  let shards = V.filter (\name -> exists "${out}/${captionsName name}") (shardFiles out) in
+  let counts = V.map (\name -> Collect.shardCount "${out}/${name}") shards in
+  let q = St.quote in
+  let narrated =
+    if V.isEmpty shards then 0
+    else match S.toInt (S.trim (St.shell "cat ${q out}/shard-*.jsonl | grep -vc '\"narratives\": \\[\\]' || true")) with
+         | Just n -> n
+         | None -> 0
+  in
+  let json =
+    Json.jObject [
+      ("kind", Json.jString "captions"),
+      ("source", Json.jString "Open Images V7 (https://storage.googleapis.com/openimages/web/index.html) with Localized Narratives (https://google.github.io/localized-narratives/)"),
+      ("license", Json.jString "Images CC BY 2.0 by their Flickr authors; labels CC BY 4.0 by Google; narratives CC BY 4.0 by Pont-Tuset et al."),
+      ("split", Json.jString settings.split),
+      ("image_size", Json.jInt settings.imageSize),
+      ("count", Json.jInt (V.sum counts)),
+      ("narrated", Json.jInt narrated),
+      ("shards", Json.jArray (V.map (\(name, n) ->
+         Json.jObject [("file", Json.jString name), ("count", Json.jInt n), ("captions", Json.jString (captionsName name))]) (V.zip shards counts)))
+    ]
+  in St.ok (writeString ("${out}/dataset.json", Json.renderIndented json))
+
+fun collect (configPath : String) =
+  let settings = settingsOf (J.field "captions" (J.load configPath)) in
+  let out = settings.out in
+  let meta = "${out}/meta" in
+  let _ = St.ok (createDirAll meta) in
+  let _ = select settings meta in
+  let selection = "${meta}/selection.jsonl" in
+  let total = lineCount selection in
+  let shards = (total + settings.shardSize - 1) / settings.shardSize in
+  let _ = say "${total} images, in ${shards} shards of ${settings.shardSize}" in
+  let todo = V.filter (\i -> not (exists "${out}/${captionsName (Collect.shardName i)}")) (V.range 0 shards) in
+  let now = if settings.shardsPerRun > 0 then V.take todo settings.shardsPerRun else todo in
+  let _ =
+    V.forEach
+      (\i ->
+        let (n, ns) = Time.timed (\() -> buildShard settings out selection i) in
+        let _ = say "shard ${i + 1}/${shards}: ${n} images in ${Time.formatNanos ns}" in
+        writeDataset settings out)
+      now
+  in
+  let _ = writeDataset settings out in
+  if V.length now < V.length todo then say "stopping after ${V.length now} shards; ${V.length todo - V.length now} to go"
+  else say "done: ${out}/dataset.json"
+
+-- --- tokens ------------------------------------------------------------------
+
+fun isLetter (c : Char) = let n = charCode c in (n >= 97 and n <= 122) or (n >= 65 and n <= 90)
+
+-- A word's letters swapped left for right, keeping what surrounds them.
+fun swapWord (word : String) =
+  let cs = S.chars word in
+  let lead = V.takeWhile (\c -> not (isLetter c)) cs in
+  let rest = V.drop cs (V.length lead) in
+  let core = V.takeWhile isLetter rest in
+  let tail = V.drop rest (V.length core) in
+  let swapped =
+    match S.fromChars core with
+    | "left" -> "right"
+    | "right" -> "left"
+    | "Left" -> "Right"
+    | "Right" -> "Left"
+    | "LEFT" -> "RIGHT"
+    | "RIGHT" -> "LEFT"
+    | "leftmost" -> "rightmost"
+    | "rightmost" -> "leftmost"
+    | "Leftmost" -> "Rightmost"
+    | "Rightmost" -> "Leftmost"
+    | other -> other
+  in "${S.fromChars lead}${swapped}${S.fromChars tail}"
+
+-- A caption as it reads for the mirrored image: left and right swapped
+-- ("left-hand" too). Narratives are spatial, so flipping an image without
+-- this would teach the model the wrong side.
+fun mirrorCaption (text : String) =
+  S.join " " (V.map (\w -> S.join "-" (V.map swapWord (S.split "-" w))) (S.split " " text))
+
+fun texts (json : Json.Json) (name : String) =
+  match Json.get name json with
+  | Just v -> (match Json.asArray v with | Just xs -> V.concatMap (\x -> match Json.asString x with | Just s -> [s] | None -> []) xs | None -> [])
+  | None -> []
+
+-- Token ids cut to `max` and padded with `pad`, and how many are real.
+fun padded (max : Int) (pad : Int) (ids : [Int]) =
+  let kept = V.take ids max in
+  (V.concat [kept, V.replicate (max - V.length kept) pad], V.length kept)
+
+-- The tokens of one shard's captions: per image its label caption's ids
+-- (`label_ids`, n x max, and `label_len`); per narrative its ids as written
+-- and mirrored (`narr_ids`, `narr_flipped`, m x max, and `narr_len`), the
+-- image it describes (`narr_image`), and per image where its narratives start
+-- and how many there are (`narr_first`, -1 for none, and `narr_count`). One
+-- empty narrative row closes the table, so it is never empty.
+fun tokenizeShard tok (max : Int) (captions : String) (path : String) =
+  let pad = Bpe.tokenId tok "<|endoftext|>" in
+  let records =
+    V.map
+      (\line -> match Json.parse line with | Ok j -> j | Err why -> raise "tokenize: ${captions}: ${why}")
+      (V.filter (\l -> not (S.isEmpty l)) (S.lines (St.ok (readToString captions))))
+  in
+  let n = V.length records in
+  let labelRows = V.map (\r -> padded max pad (Bpe.encode tok (J.textOr "a photo" "labels" r))) records in
+  let narr =
+    V.concatMap
+      (\(i, r) ->
+        V.map
+          (\text ->
+            let mirrored = mirrorCaption text in
+            let (ids, len) = padded max pad (Bpe.encode tok text) in
+            let (flipped, _) = if mirrored == text then (ids, len) else padded max pad (Bpe.encode tok mirrored) in
+            (i, ids, flipped, len))
+          (texts r "narratives"))
+      (V.zip (V.range 0 n) records)
+  in
+  let counts = V.map (\r -> V.length (texts r "narratives")) records in
+  let firsts =
+    fst (V.foldl (\(acc, at) c -> (V.pushBack acc (if c == 0 then 0 - 1 else at), at + c)) ([], 0) counts)
+  in
+  let m = V.length narr + 1 in
+  let empty = V.replicate max pad in
+  T.scope (\() ->
+    T.saveWeights path [
+      ("label_ids", T.fromInts [n, max] (V.concatMap fst labelRows)),
+      ("label_len", T.fromInts [n] (V.map snd labelRows)),
+      ("narr_ids", T.fromInts [m, max] (V.concat [V.concatMap (\(_, ids, _, _) -> ids) narr, empty])),
+      ("narr_flipped", T.fromInts [m, max] (V.concat [V.concatMap (\(_, _, f, _) -> f) narr, empty])),
+      ("narr_len", T.fromInts [m] (V.pushBack (V.map (\(_, _, _, l) -> l) narr) 0)),
+      ("narr_image", T.fromInts [m] (V.pushBack (V.map (\(i, _, _, _) -> i) narr) 0)),
+      ("narr_first", T.fromInts [n] firsts),
+      ("narr_count", T.fromInts [n] counts)
+    ])
+
+-- `key=value` options.
+fun option (options : [String]) (key : String) (fallback : String) =
+  match V.find (\o -> S.startsWith "${key}=" o) options with
+  | Just o -> S.drop o (S.byteLength key + 1)
+  | None -> fallback
+
+fun tokenize (args : [String]) =
+  let dir = V.getOr "" args 0 in
+  let tokDir = V.getOr "" args 1 in
+  let options = V.drop args 2 in
+  let max = match S.toInt (option options "max_tokens" "128") with | Just n -> n | None -> 128 in
+  -- part=k/n: this process takes every n-th shard from the k-th, so several
+  -- can share the work.
+  let (part, parts) =
+    let pieces = S.split "/" (option options "part" "0/1") in
+    match (S.toInt (V.getOr "" pieces 0), S.toInt (V.getOr "" pieces 1)) with
+    | (Just x, Just y) -> (x, y)
+    | _ -> (0, 1)
+  in
+  let _ = if S.isEmpty dir or S.isEmpty tokDir then raise "usage: tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n]" else () in
+  let tok = Bpe.load tokDir in
+  let shards = V.filter (\name -> exists "${dir}/${captionsName name}") (shardFiles dir) in
+  let mine = V.map snd (V.filter (\(i, _) -> i % parts == part) (V.zip (V.range 0 (V.length shards)) shards)) in
+  V.forEach
+    (\name ->
+      let path = "${dir}/${tokensName name}" in
+      if exists path then ()
+      else
+        let (_, ns) = Time.timed (\() -> T.run (\() -> tokenizeShard tok max "${dir}/${captionsName name}" path)) in
+        println "tokenize: ${name} in ${Time.formatNanos ns}")
+    mine
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+@test fun labelsReadAsPhrases () =
+  assertEq
+    (V.map phraseOf ["Dog", "Apple", "Grass", "Jeans", "Human arm", "Adapter (Electrical)", "Skiing", "Umbrella", "Unicycle", "Bus", "Glasses", "Cattle", "Hour", "Building", "Blue", "Close-up"])
+    ["a dog", "an apple", "grass", "jeans", "an arm", "an adapter", "skiing", "an umbrella", "a unicycle", "a bus", "glasses", "a cow", "an hour", "a building", "blue", "-"]
+    "articles where they belong, none on masses and plurals"
+
+@test fun mirroringSwapsLeftAndRight () =
+  assertEq
+    (mirrorCaption "On the left side a man, and on the right a left-hand glove. Rightmost: (left) trees.")
+    "On the right side a man, and on the left a right-hand glove. Leftmost: (right) trees."
+    "every left is right and the rest stays"
+
+def scratch = "target/test-captions"
+
+-- The perl tools on a few lines: cleaning, label captions, the join.
+@test fun narrativesAndLabelsJoin () =
+  let _ = createDirAll scratch in
+  let q = St.quote in
+  let narrJson =
+    S.concatAll [
+      "{\"dataset_id\": \"open_images\", \"image_id\": \"00aa\", \"annotator_id\": 1, \"caption\": \"In this image we can see a  dog on the grass .\", \"timed_caption\": [{\"utterance\": \"x\"}]}\n",
+      "{\"dataset_id\": \"open_images\", \"image_id\": \"00bb\", \"annotator_id\": 2, \"caption\": \"In this picture there is a \\\"red\\\" car\\non the road\", \"traces\": []}\n",
+      "{\"dataset_id\": \"open_images\", \"image_id\": \"00cc\", \"annotator_id\": 3, \"caption\": \"a cat\"}\n",
+      "{\"dataset_id\": \"open_images\", \"image_id\": \"00dd\", \"annotator_id\": 4, \"caption\": \"Not available for download, so it is left out.\"}\n"
+    ]
+  in
+  let _ = St.ok (writeString ("${scratch}/narr.jsonl", narrJson)) in
+  let _ = St.ok (writeString ("${scratch}/available.csv", "ImageID\n00aa\n00bb\n00cc\n00ee\n")) in
+  let _ = St.ok (writeString ("${scratch}/names.tsv", "/m/dog\ta dog\t1\n/m/grass\tgrass\n/m/car\ta car\n/m/road\ta road\n")) in
+  let labelsCsv =
+    S.concatAll [
+      "ImageID,Source,LabelName,Confidence\n",
+      "00aa,verification,/m/dog,1\n", "00aa,verification,/m/grass,1\n", "00aa,verification,/m/car,0\n",
+      "00bb,verification,/m/car,1\n", "00bb,verification,/m/road,1\n", "00bb,verification,/m/grass,1\n",
+      "00ee,verification,/m/grass,1\n", "00ff,verification,/m/dog,1\n"
+    ]
+  in
+  let _ = St.ok (writeString ("${scratch}/labels.csv", labelsCsv)) in
+  let _ = St.shell "perl tools/narratives.pl ${q "${scratch}/available.csv"} < ${q "${scratch}/narr.jsonl"} > ${q "${scratch}/narr.tsv"}" in
+  let _ = St.shell "perl tools/labels.pl ${q "${scratch}/names.tsv"} ${q "${scratch}/available.csv"} 2 ${q "${scratch}/work"} < ${q "${scratch}/labels.csv"} > ${q "${scratch}/labels.tsv"}" in
+  let _ = assertEq (St.ok (readToString "${scratch}/narr.tsv")) "00aa\tA dog on the grass.\n00bb\tThere is a \\\"red\\\" car on the road.\n" "openings dropped, escapes kept, short ones and unavailable ones left out" in
+  -- The dog is curated; grass is on three images, the car and the road on one.
+  let _ = assertEq (St.ok (readToString "${scratch}/labels.tsv")) "00aa\ta photo of a dog and grass\n00bb\ta photo of grass and a car\n00ee\ta photo of grass\n" "curated labels first, then the commonest, two of each available image" in
+  let joined = \(extra : Int) (count : Int) -> V.map idOf (S.lines (St.shell "perl tools/join-captions.pl ${q "${scratch}/narr.tsv"} ${q "${scratch}/labels.tsv"} ${extra} ${count}")) in
+  let first = V.getOr "" (S.lines (St.shell "perl tools/join-captions.pl ${q "${scratch}/narr.tsv"} ${q "${scratch}/labels.tsv"} 0 0")) 1 in
+  let _ =
+    assertEq
+      (match Json.parse first with
+       | Ok j -> (texts j "narratives", J.textOr "" "labels" j)
+       | Err why -> ([why], ""))
+      (["There is a \"red\" car on the road."], "a photo of grass and a car")
+      "a line is JSON with the narratives and the label caption"
+  in
+  assertEq (joined 0 0, joined 1 0, joined (0 - 1) 2) (["00aa", "00bb"], ["00aa", "00bb", "00ee"], ["00aa", "00bb"]) "narrated images, plus label-only ones, cut to a count"
+
+@test fun shardsTokenize () =
+  if not (exists "/home/user/refs/qwen-image/tokenizer/vocab.json") then ()
+  else
+    let _ = createDirAll scratch in
+    let tok = Bpe.load "/home/user/refs/qwen-image/tokenizer" in
+    let _ =
+      St.ok (writeString ("${scratch}/shard.jsonl",
+        "{\"id\": \"a\", \"narratives\": [\"A dog on the left.\"], \"labels\": \"a photo of a dog\"}\n{\"id\": \"b\", \"narratives\": [], \"labels\": \"a photo of grass\"}\n{\"id\": \"c\", \"narratives\": [\"One.\", \"Two cats.\"], \"labels\": \"a photo of a cat\"}\n"))
+    in
+    let path = "${scratch}/shard.tokens.safetensors" in
+    let got =
+      toResult (\() ->
+        T.run (\() ->
+          T.scope (\() ->
+            let _ = tokenizeShard tok 8 "${scratch}/shard.jsonl" path in
+            let w = T.openWeights path in
+            let ints = \name -> T.toInts (T.weight w name) in
+            let answer =
+              (
+                T.shape (T.weight w "label_ids"),
+                T.shape (T.weight w "narr_ids"),
+                ints "narr_first", ints "narr_count", ints "narr_image", ints "narr_len",
+                V.take (ints "label_ids") 8 == V.take (V.concat [Bpe.encode tok "a photo of a dog", V.replicate 8 151643]) 8,
+                V.take (ints "narr_flipped") 8 == V.take (V.concat [Bpe.encode tok "A dog on the right.", V.replicate 8 151643]) 8
+              )
+            in
+            let _ = T.closeWeights w in
+            answer)))
+    in
+    assertEq
+      got
+      (Ok ([3, 8], [4, 8], [0, 0 - 1, 1], [1, 0, 2], [0, 2, 2, 0], [6, 2, 3, 0], True, True))
+      "a label row per image, a row per narrative and a closing one, mirrored ids"

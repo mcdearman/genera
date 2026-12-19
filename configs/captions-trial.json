@@ -1,0 +1,11 @@
+{
+  "captions": {
+    "out": "data/captions-trial",
+    "split": "validation",
+    "image_size": 128,
+    "count": 384,
+    "shard_size": 128,
+    "parallel": 16,
+    "converters": 4
+  }
+}

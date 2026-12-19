@@ -1,0 +1,13 @@
+{
+  "captions": {
+    "out": "data/captions-256",
+    "split": "train",
+    "image_size": 256,
+    "count": 0,
+    "extra": 0,
+    "max_labels": 4,
+    "shard_size": 2048,
+    "parallel": 64,
+    "converters": 24
+  }
+}

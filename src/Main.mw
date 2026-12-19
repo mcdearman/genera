@@ -37,6 +37,7 @@ mod Rewards
 mod EditTasks
 mod QwenEdit
 mod Server
+mod Captions
 
 use Std.Exn (toResult)
 use Std.Collections.Vector as V
@@ -50,6 +51,7 @@ use Genera.QwenEdit as QwenEdit
 use Genera.Server as Server
 use Genera.Bpe as Bpe
 use Genera.EditTasks as EditTasks
+use Genera.Captions as Captions
 use Std.Time as Time
 
 def usage =
@@ -73,6 +75,8 @@ fun command (args : [String]) =
   | "edit-tasks" -> EditTasks.command (V.drop args 1)
   | "edit" -> QwenEdit.command (V.drop args 1)
   | "serve" -> Server.command (V.drop args 1)
+  | "captions" -> Captions.collect (V.getOr "" args 1)
+  | "tokenize" -> Captions.tokenize (V.drop args 1)
   | "tokens" ->
       let (tok, loading) = Time.timed (\() -> Bpe.load (V.getOr "" args 1)) in
       let (ids, encoding) = Time.timed (\() -> Bpe.encode tok (V.getOr "" args 2)) in
