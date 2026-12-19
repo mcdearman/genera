@@ -1,6 +1,6 @@
 {
   "collect": {
-    "out": "data/openimages-large-128",
+    "out": "data/openimages-boxable-128",
     "split": "train",
     "image_size": 128,
     "per_class": 1000,

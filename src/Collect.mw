@@ -39,6 +39,8 @@ def metadataUrl = "https://storage.googleapis.com/openimages/v7"
 
 def imageUrl = "https://open-images-dataset.s3.amazonaws.com"
 
+def boxableUrl = "https://storage.googleapis.com/openimages/2018_04/train/train-images-boxable-with-rotation.csv"
+
 fun settingsOf json =
   let split = J.textOr "train" "split" json in
   {
@@ -95,14 +97,17 @@ fun resolve settings (ids : H.HashMap String String) =
 
 -- --- choosing images ---------------------------------------------------------
 
--- Reads `mid,index` lines, then the labels CSV (sorted by image) on standard
--- input; at each image, of its positively verified wanted labels, picks the
--- one chosen least so far that is under the cap. Prints
+-- Reads `mid,index` lines, then the ids of the images that can be downloaded
+-- (or `-` for all), then the labels CSV (sorted by image) on standard input;
+-- at each available image, of its positively verified wanted labels, picks
+-- the one chosen least so far that is under the cap. Prints
 -- `image,class,all wanted labels`.
 def selectAwk =
   "BEGIN { FS = \",\" }
-NR == FNR { want[$1] = $2; next }
+FILENAME == ARGV[1] { want[$1] = $2; next }
+FILENAME == ARGV[2] { if (FNR > 1) { have[$1] = 1; any = 1 }; next }
 FNR == 1 { next }
+any && !($1 in have) { next }
 { sub(/\\r$/, \"\", $4) }
 $1 != cur { flush(); cur = $1 }
 ($4 + 0) == 1 && ($3 in want) { labs[++n] = want[$3] }
@@ -132,11 +137,20 @@ fun select settings classes (meta : String) =
     let _ = St.ok (writeString (wanted, S.join "" (V.map (\c -> "${c.mid},${c.index}\n") classes))) in
     let script = "${meta}/select.awk" in
     let _ = St.ok (writeString (script, selectAwk)) in
-    let _ = say "streaming ${settings.labels} (the training split's is 2.7 GB)" in
     let q = St.quote in
+    -- The public bucket holds only the "boxable" training images (1.74M of
+    -- the 9M); the other splits are there whole.
+    let available = "${meta}/available.csv" in
+    let _ =
+      if settings.split == "train" then
+        let _ = say "listing the downloadable training images" in
+        let _ = St.shell "curl -sfL ${q boxableUrl} | cut -d, -f1 > ${q "${available}.tmp"} && mv ${q "${available}.tmp"} ${q available}" in ()
+      else St.ok (writeString (available, "ImageID\n"))
+    in
+    let _ = say "streaming ${settings.labels} (the training split's is 2.7 GB)" in
     let _ =
       St.shell
-        "curl -sfL ${q settings.labels} | awk -v cap=${settings.perClass} -f ${q script} ${q wanted} - > ${q "${path}.tmp"} && mv ${q "${path}.tmp"} ${q path}"
+        "curl -sfL ${q settings.labels} | awk -v cap=${settings.perClass} -f ${q script} ${q wanted} ${q available} - > ${q "${path}.tmp"} && mv ${q "${path}.tmp"} ${q path}"
     in say "selection written: ${path}"
 
 -- The chosen images: (image id, class index, every wanted label).
@@ -168,7 +182,7 @@ fun buildShard settings (out : String) (i : Int) images =
     \wanted ->
       S.join "" (V.map (\(id, _, _) -> "url = \"${imageUrl}/${settings.split}/${id}.jpg\"\noutput = \"${dir}/${id}.jpg\"\n") wanted)
   in
-  -- The bucket throttles a busy client (503 Slow Down), and a stalled
+  -- The bucket can throttle a busy client (503 Slow Down), and a stalled
   -- transfer would hold a shard up for minutes: every download has a time
   -- limit and retries with backoff. Photos still missing after the parallel
   -- pass get second and third passes at a quarter of the parallelism and a
@@ -178,7 +192,7 @@ fun buildShard settings (out : String) (i : Int) images =
     \(parallel : Int) wanted ->
       let _ = St.ok (writeString ("${dir}/curl.cfg", configOf wanted)) in
       run "curl" [
-        "--parallel", "--parallel-max", show parallel, "--retry", "6", "--retry-all-errors", "--retry-delay", "2",
+        "--parallel", "--parallel-max", show parallel, "--retry", "6", "--retry-delay", "2",
         "--connect-timeout", "20", "--max-time", "90", "-sfL", "-K", "${dir}/curl.cfg"
       ]
   in

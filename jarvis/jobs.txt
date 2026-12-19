@@ -1,9 +1,11 @@
 # Jobs for the Jarvis Labs instance (see tools/jarvis.sh). One per line:
 # `<id> <command>`, run once each, in order. Never reuse an id. A `stop` line
-# must come before the job it stops.
+# must come before the job it stops; `now` jobs run at once, beside the others.
 check-1 sh nvidia-smi && meadow --version && meadow test
 stop-1 stop collect-1
+stop-2 stop collect-2
 collect-1 collect configs/collect-openimages-large.json
 collect-2 collect configs/collect-openimages-large.json
+look-1 now ps aux | grep -E 'curl|mogrify|meadow' | grep -v grep | head
+collect-3 collect configs/collect-openimages-large.json
 train-1 train configs/dit-s-64.json
-look-1 now ps aux | grep -E 'curl|mogrify|meadow' | grep -v grep | head; ls -la data/openimages-large-128 | tail -8; for d in data/openimages-large-128/tmp-*; do echo "$d $(ls $d | wc -l)"; done; curl -sS -o /dev/null -w '%{http_code} %{time_total}s\n' https://open-images-dataset.s3.amazonaws.com/train/000002b66c9c498e.jpg

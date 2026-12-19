@@ -1,6 +1,6 @@
 {
   "name": "dit-b-128",
-  "data": "data/openimages-large-128",
+  "data": "data/openimages-boxable-128",
   "device": "cuda",
   "data_device": "cpu",
   "model": { "image_size": 128, "patch": 8, "dim": 768, "depth": 12, "heads": 12 },

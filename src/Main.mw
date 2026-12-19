@@ -15,6 +15,7 @@ mod Categories
 mod Collect
 mod Data
 mod Train
+mod Hub
 
 use Std.Exn (toResult)
 use Std.Collections.Vector as V
