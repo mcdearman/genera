@@ -1,10 +1,11 @@
 -- Data: the dataset `Collect` writes, loaded for training.
 --
--- Every shard is read, turned into float images in [-1, 1] at the training
--- resolution (averaged down from the collected one), and kept whole on
--- `device`: 100k images at 64 px are 4.9 GB as float32, which a training GPU
--- holds beside the model. Batches are drawn at random with replacement, and
--- half of them mirrored left to right.
+-- Every shard is read, brought to the training resolution (averaged down
+-- from the collected one, then rounded back to whole 8-bit values), and kept
+-- whole on `device` as `UInt8` (N, 3, H, W): 266k images at 64 px are 3.3 GB,
+-- a quarter of what they were as float32. Batches are drawn at random with
+-- replacement, turned into float [-1, 1] after they are picked, and half of
+-- them mirrored left to right.
 
 use Std.Exn (raise)
 use Std.Collections.Vector as V
@@ -24,31 +25,45 @@ fun describe (dir : String) =
     shards = V.map (\s -> J.text (J.field "file" s)) (J.items (J.field "shards" json))
   }
 
--- Every image of the dataset in `dir`, at `resolution` pixels, on `device`.
+-- 8-bit images, any integer or float dtype holding 0..255, as float32
+-- values in [-1, 1].
+fun floatImages (bytes : Tensor) = bytes |> T.cast Dtype.Float32 |> T.mulScalar (1.0 / 127.5) |> T.addScalar (0.0 - 1.0)
+
+-- Images (N, H, W, 3) of 8-bit values, as collected `from` pixels a side, as
+-- `UInt8` (N, 3, H, W) at `to` pixels: each block of pixels averaged, and the
+-- average rounded to the nearest whole value (half to even). At the collected
+-- size nothing is averaged and the bytes are the collected ones.
+fun atResolution (from : Int) (to : Int) (images : Tensor) =
+  let channelsFirst = Nn.permute [0, 3, 1, 2] images in
+  if from == to then T.cast Dtype.UInt8 channelsFirst
+  else
+    channelsFirst
+    |> T.cast Dtype.Float32
+    |> Nn.shrink from to
+    |> T.round
+    |> T.cast Dtype.UInt8
+
+-- Every image of the dataset in `dir`, at `resolution` pixels, on `device`:
+-- `images` is `UInt8` (N, 3, resolution, resolution), `labels` `Int64` (N).
+-- `floatImages` makes float ones of any part of it.
 fun load (dir : String) (resolution : Int) (device : Device) =
   let info = describe dir in
   let _ = if V.isEmpty info.shards then raise "data: ${dir} has no shards yet (run collect)" else () in
+  -- Each shard is shrunk on the CPU and the whole set moved once, so the
+  -- device never holds the parts and their concatenation together.
   let shard =
     \(name : String) ->
       T.scope (\() ->
         let w = T.openWeights "${dir}/${name}" in
-        let images =
-          T.weight w "images"
-          |> T.cast Dtype.Float32
-          |> Nn.permute [0, 3, 1, 2]
-          |> Nn.shrink info.imageSize resolution
-          |> T.mulScalar (1.0 / 127.5)
-          |> T.addScalar (0.0 - 1.0)
-          |> T.to device
-        in
-        let labels = T.to device (T.weight w "labels") in
+        let images = atResolution info.imageSize resolution (T.weight w "images") in
+        let labels = T.weight w "labels" in
         let _ = T.closeWeights w in
         (T.keep images, T.keep labels))
   in
   T.scope (\() ->
     let parts = V.map shard info.shards in
-    let images = T.keep (T.cat 0 (V.map fst parts)) in
-    let labels = T.keep (T.cat 0 (V.map snd parts)) in
+    let images = T.keep (T.to device (T.cat 0 (V.map fst parts))) in
+    let labels = T.keep (T.to device (T.cat 0 (V.map snd parts))) in
     {
       info,
       images,
@@ -59,14 +74,88 @@ fun load (dir : String) (resolution : Int) (device : Device) =
       reversed = T.keep (T.to device (T.fromInts [resolution] (V.reverse (V.range 0 resolution))))
     })
 
--- A random batch of `size` images and their labels, on `device`.
+-- A random batch of `size` images, float in [-1, 1], and their labels, on
+-- `device`. The randomness is drawn as it always was (the indices, then the
+-- flips), so a seed picks the same batches it did when the images were held
+-- as floats.
 fun batch ds (size : Int) (flip : Bool) (device : Device) =
   let dataDevice = T.device ds.images in
   let index = Nn.randIntsOn dataDevice size ds.count in
-  let images = T.to device (T.indexSelect 0 index ds.images) in
+  let bytes = T.to device (T.indexSelect 0 index ds.images) in
   let labels = T.to device (T.indexSelect 0 index ds.labels) in
-  if not flip then (images, labels)
+  if not flip then (floatImages bytes, labels)
   else
-    let mirrored = T.indexSelect 3 (T.to device ds.reversed) images in
-    let m = T.reshape [size, 1, 1, 1] (Nn.bernoulliOn device size 0.5) in
-    (T.add (T.mul m mirrored) (T.mul (T.addScalar 1.0 (T.neg m)) images), labels)
+    let mirrored = T.indexSelect 3 (T.to device ds.reversed) bytes in
+    let m = T.reshape [size, 1, 1, 1] (T.gtScalar 0.5 (Nn.bernoulliOn device size 0.5)) in
+    (floatImages (T.selectWhere m mirrored bytes), labels)
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+-- Collected images (N, H, W, 3) of random bytes.
+fun randomBytes (shape : [Int]) = T.cast Dtype.UInt8 (T.floor (T.mulScalar 256.0 (T.rand shape)))
+
+-- How the images were loaded when they were held as floats.
+fun floatPath (from : Int) (to : Int) (images : Tensor) =
+  images
+  |> T.cast Dtype.Float32
+  |> Nn.permute [0, 3, 1, 2]
+  |> Nn.shrink from to
+  |> T.mulScalar (1.0 / 127.5)
+  |> T.addScalar (0.0 - 1.0)
+
+fun worst (a : Tensor) (b : Tensor) = T.item (T.amax (T.abs (T.sub a b)))
+
+@test fun bytesAtTheTrainingSizeAreTheFloatPathRounded () =
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let _ = T.manualSeed 3 in
+          let collected = randomBytes [5, 16, 16, 3] in
+          let same = atResolution 16 16 collected in
+          let shrunk = atResolution 16 4 collected in
+          (
+            T.dtype shrunk,
+            T.shape shrunk,
+            worst (floatImages same) (floatPath 16 16 collected),
+            -- Half a step of 8 bits at most, in [-1, 1]: 0.5 / 127.5.
+            worst (floatImages shrunk) (floatPath 16 4 collected) <= 0.5 / 127.5 + 0.000001,
+            worst (floatImages shrunk) (floatPath 16 4 collected) > 0.0
+          ))))
+  in assertEq got (Ok (Dtype.UInt8, [5, 3, 4, 4], 0.0, True, True)) "equal at the collected size, within rounding below it"
+
+@test fun batchesAreTheOnesTheFloatImagesGave () =
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let _ = T.manualSeed 5 in
+          let collected = randomBytes [7, 8, 8, 3] in
+          let floats = floatPath 8 8 collected in
+          let ds = {
+            images = atResolution 8 8 collected,
+            labels = T.fromInts [7] [0, 1, 2, 3, 4, 5, 6],
+            count = 7,
+            reversed = T.fromInts [8] (V.reverse (V.range 0 8))
+          }
+          in
+          -- The float-held batch, as `batch` made it then.
+          let old =
+            \(size : Int) ->
+              let index = Nn.randIntsOn Device.Cpu size 7 in
+              let images = T.indexSelect 0 index floats in
+              let mirrored = T.indexSelect 3 ds.reversed images in
+              let m = T.reshape [size, 1, 1, 1] (Nn.bernoulliOn Device.Cpu size 0.5) in
+              (T.add (T.mul m mirrored) (T.mul (T.addScalar 1.0 (T.neg m)) images), T.indexSelect 0 index ds.labels)
+          in
+          let _ = T.manualSeed 11 in
+          let (a, al) = old 16 in
+          let _ = T.manualSeed 11 in
+          let (b, bl) = batch ds 16 True Device.Cpu in
+          let _ = T.manualSeed 11 in
+          let (c, _) = batch ds 16 False Device.Cpu in
+          (T.dtype b, worst a b, T.toInts al == T.toInts bl, T.item (T.amax c) <= 1.0 and T.item (T.amin c) >= 0.0 - 1.0))))
+  in assertEq got (Ok (Dtype.Float32, 0.0, True, True)) "the same images, flips and labels from the same seed"

@@ -186,7 +186,7 @@ hand. From a machine with SSH, `jl ssh <id>` does the same.
 | `src/Train.mw`          | training, checkpoints, sampling a run                  |
 | `src/Grpo.mw`           | RL: SDE sampling with log-probabilities, GRPO update   |
 | `src/Nn.mw`             | tensor helpers MeadowTorch has no single call for      |
-| `src/Safetensors.mw`    | writing `.safetensors` files                           |
+| `src/Safetensors.mw`    | `.safetensors` files and their metadata                |
 | `src/Images.mw`         | writing PNG grids                                      |
 | `tools/jarvis.sh`       | training on Jarvis Labs                                |
 
@@ -195,18 +195,15 @@ hand. From a machine with SSH, `jl ssh <id>` does the same.
 These have been requested upstream. Genera works around them for now, and
 each workaround is marked where it is used:
 
-- **Saving weights.** `Safetensors.mw` writes the files itself, through Meadow
-  lists. That is slow for large models.
-- **Setting the learning rate.** Warmup is done by scaling each AdamW update,
-  which is exact. A resumed run starts the optimizer's moments afresh.
-- **bf16 autocast and TF32.** Training runs in strict FP32 until then, which
-  is several times slower on an A100 than it needs to be.
-- **uint8 tensors and byte transfer.** Shards load as int64 for a moment.
-- **`permute`, `clamp`, `silu`, RMSNorm, grad-norm clipping, in-place lerp.**
-  These are composed from existing calls in `Nn.mw`.
-- **Convolutions**, which the latent autoencoder needs (see the roadmap).
+- **An optimizer's state.** A resumed run starts AdamW's moments afresh.
+- **String metadata in `saveWeights`.** `Safetensors.save` has MeadowTorch
+  write the tensors, then writes the header again with the metadata in front
+  of them (one copy of the file, by `tail`).
+- **`permute`.** Composed from transposes in `Nn.mw`.
 
-MeadowTorch 0.8.0 (main since 2026-12-19) has saving weights, the learning
-rate, bf16 autocast, TF32, uint8 and byte transfer, the small ops and
-convolutions. Training already turns on TF32 on CUDA. Moving the workarounds
-above onto 0.8.0's calls comes next.
+Training keeps the dataset on the GPU as uint8 and runs the forward pass and
+loss under bf16 autocast on CUDA (`"precision"` in a config's `train`:
+`bf16`, `tf32` or `fp32`), with float32 weights, optimizer and EMA. The
+learning rate is set on the optimizer for warmup, and checkpoints are written
+from C: DiT-S's two copies of its weights in about 0.3 s, where they took two
+minutes through Meadow lists.

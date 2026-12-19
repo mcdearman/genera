@@ -1,9 +1,8 @@
 -- Nn: the pieces a diffusion transformer is built from that MeadowTorch does
 -- not have as one call, composed from the calls it does have.
 --
--- Some of these are stopgaps for features requested upstream (see
--- ROADMAP.md): `permute`, `silu`, `rmsNorm`, `clamp01`, `clipGradNorm` and the
--- in-place EMA update each become one MeadowTorch call once it has them.
+-- `silu`, `rmsNorm`, `clipGradNorm` and the in-place EMA update are now one
+-- MeadowTorch call each, kept here under the names the models use.
 
 use Std.Exn (raise)
 use Std.Collections.Vector as V
@@ -66,14 +65,13 @@ fun shrink (from : Int) (to : Int) (x : Tensor) =
 
 -- --- activations and norms ---------------------------------------------------
 
-fun silu (x : Tensor) = T.mul x (T.sigmoid x)
+fun silu (x : Tensor) = T.silu x
 
 -- Each vector along the last dimension divided by its root mean square, then
 -- scaled by `weight`.
-fun rmsNorm (weight : Tensor) (x : Tensor) =
-  let last = T.ndim x - 1 in
-  let meanSquare = T.unsqueeze last (T.meanDim last (T.mul x x)) in
-  T.mul (T.mul x (T.powScalar (0.0 - 0.5) (T.addScalar 0.000001 meanSquare))) weight
+-- The weight is cast to `x`'s dtype (a no-op but under autocast), which
+-- libtorch's fused kernel needs; it sums in float32 either way.
+fun rmsNorm (weight : Tensor) (x : Tensor) = T.rmsNorm (T.cast (T.dtype x) weight) 0.000001 x
 
 -- Values clamped to [0, 1].
 fun clamp01 (x : Tensor) = T.sub (T.relu x) (T.relu (T.addScalar (0.0 - 1.0) x))
@@ -127,38 +125,13 @@ fun constant (device : Device) (t : Tensor) = T.scope (\() -> T.keep (T.to devic
 -- --- training ----------------------------------------------------------------
 
 -- Scale every gradient so that their joint L2 norm is at most `maxNorm`;
--- answers the norm before scaling. Gradients are aliases of the parameters'
--- own, so the scaling is in place.
-fun clipGradNorm (maxNorm : Float) (params : [Tensor]) =
-  T.scope (\() ->
-    let grads = V.concatMap (\p -> match T.grad p with | Just g -> [g] | None -> []) params in
-    -- Summed on the gradients' device; only the total crosses to the CPU.
-    let squares = V.map (\g -> T.sum (T.mul g g)) grads in
-    let total =
-      match V.head squares with
-      | Just first -> T.noGrad (\() -> V.foldl T.add first (V.drop squares 1))
-      | None -> T.zeros []
-    in
-    let norm = F.sqrt (T.item total) in
-    let _ =
-      if norm > maxNorm then
-        let factor = maxNorm / (norm + 0.000001) in
-        V.forEach (\g -> T.mulInPlace (T.to (T.device g) (T.scalar factor)) g) grads
-      else ()
-    in norm)
+-- answers the norm before scaling.
+fun clipGradNorm (maxNorm : Float) (params : [Tensor]) = T.clipGradNorm maxNorm params
 
--- `ema <- decay * ema + (1 - decay) * param`, for each pair, in place.
+-- `ema <- decay * ema + (1 - decay) * param`, for each pair, in place: one
+-- `lerp` each, `ema + (1 - decay) (param - ema)`.
 fun emaUpdate (decay : Float) (pairs : [(Tensor, Tensor)]) =
-  T.scope (\() ->
-    match V.head pairs with
-    | None -> ()
-    | Just (first, _) ->
-        let d = T.to (T.device first) (T.scalar decay) in
-        V.forEach
-          (\(ema, param) ->
-            let _ = T.mulInPlace d ema in
-            T.addInPlace (1.0 - decay) (T.detach param) ema)
-          pairs)
+  V.forEach (\(ema, param) -> T.lerpInPlace (1.0 - decay) param ema) pairs
 
 -- --- tests -------------------------------------------------------------------
 

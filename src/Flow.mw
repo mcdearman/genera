@@ -44,7 +44,8 @@ fun perImage (t : Tensor) = T.reshape [T.size t 0, 1, 1, 1] t
 
 -- The velocity the model's clean-image estimate implies at `z`, time `t`.
 fun velocity flow model (z : Tensor) (t : Tensor) (labels : Tensor) =
-  let xHat = Dit.forward model z t labels in
+  -- Float32 from here, whatever precision the network ran in.
+  let xHat = T.cast Dtype.Float32 (Dit.forward model z t labels) in
   -- max(1 - t, minGap) = relu(1 - t - minGap) + minGap
   let gap = T.addScalar flow.minGap (T.relu (T.addScalar (1.0 - flow.minGap) (T.neg t))) in
   T.div (T.sub xHat z) (perImage gap)

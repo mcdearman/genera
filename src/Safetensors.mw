@@ -1,14 +1,14 @@
--- Safetensors: writing `.safetensors` files, the format MeadowTorch reads
--- with `T.openWeights` and Hugging Face publishes weights in: an 8-byte
+-- Safetensors: `.safetensors` files, the format MeadowTorch reads with
+-- `T.openWeights` and Hugging Face publishes weights in: an 8-byte
 -- little-endian header length, a JSON header naming each tensor's dtype, shape
--- and byte range, then the tensors' bytes.
+-- and byte range (and string `__metadata__`), then the tensors' bytes.
 --
--- This is a stopgap until MeadowTorch can save weights itself (requested
--- upstream). Each tensor's bytes are written to a part file and the parts are
--- joined with `cat`, so the whole file is never one Meadow byte array; a
--- tensor's values still pass through a Meadow list, which is slow for large
--- models but fine for checkpoints taken every few thousand steps.
-
+-- `save` has MeadowTorch's `saveWeights` write the tensors, from C, and adds
+-- the string metadata, which `saveWeights` cannot write yet (requested
+-- upstream), by writing the header again in front of the tensors' bytes: one
+-- copy of the file with `tail`, so the bytes never pass through Meadow.
+-- `write` joins tensors' bytes from part files under a header made here, for
+-- bytes that are already in files (`Images.loadRgb`).
 use Std.Exn (raise)
 use Std.Json as Json
 use Std.String as S
@@ -16,7 +16,7 @@ use Std.Collections.Vector as V
 use Std.Ffi as Ffi
 use Std.Bytes (bytesSetU64LE, bytesGetU64LE)
 use Torch as T
-use Torch (Tensor, Device)
+use Torch (Tensor, Device, Dtype)
 
 -- A tensor to write: its name, its dtype as safetensors spells it ("F32",
 -- "I64", "U8"), its shape, and the file holding its bytes, row-major,
@@ -88,27 +88,24 @@ fun write (path : String) (metadata : [(String, String)]) entries =
   let _ = shell "cat ${quote head} ${parts} > ${quote "${path}.tmp"} && mv ${quote "${path}.tmp"} ${quote path} && rm -f ${quote head} ${parts}" in
   ()
 
--- Save named float tensors to `path`.
+-- Save named tensors to `path` as float32, with string `metadata`. The file
+-- is written beside `path` and renamed over it, so one being replaced is
+-- never left half written.
 fun save (path : String) (metadata : [(String, String)]) (named : [(String, Tensor)]) =
-  let entries =
-    V.map
-      (\(i, (name, t)) ->
-        let part = "${path}.part${i}" in
-        let _ = writeF32 part t in
-        entry name "F32" (T.shape t) part)
-      (V.zip (V.range 0 (V.length named)) named)
-  in write path metadata entries
+  let bare = "${path}.weights" in
+  let _ = T.scope (\() -> T.saveWeights bare (V.map (\(name, t) -> (name, T.cast Dtype.Float32 t)) named)) in
+  withMetadata bare metadata path
 
--- The string metadata of a safetensors file.
--- Only the header is read: its 8-byte length with `head`, then that many bytes
--- with `tail | head`. Reading more (the whole 100 MB shard, later its first
--- 16 MiB) made a byte array per shard too big for the nursery, and the
+-- The header of the safetensors file at `path`: its length, and its JSON.
+-- Only the header is read: its 8-byte length with `head`, then that many
+-- bytes with `tail | head`. Reading more (the whole 100 MB shard, later its
+-- first 16 MiB) made a byte array per shard too big for the nursery, and the
 -- collector re-reads the dataset after every shard. Such arrays go straight
 -- to Meadow's old generation, which (0.5.0-dev) is slow to take their blocks
 -- back and takes fresh ones meanwhile: after 4 GiB of them its block table is
 -- half full, and from then on every collection is a full one, marking the
 -- whole 266k-image selection. A shard took 25 minutes instead of 20 s.
-fun metadataOf (path : String) =
+fun headerOf (path : String) =
   let start = "${path}.head" in
   let _ = shell "head -c 8 ${quote path} > ${quote start}" in
   let first = ok (readBytes start) in
@@ -116,14 +113,36 @@ fun metadataOf (path : String) =
   let _ = shell "tail -c +9 ${quote path} | head -c ${show size} > ${quote start}" in
   let bytes = ok (readBytes start) in
   let _ = removeFile start in
-  let header = Json.parse (bytesToString bytes) in
-  match header with
+  match Json.parse (bytesToString bytes) with
   | Err why -> raise "safetensors: ${path}: ${why}"
-  | Ok json ->
-      (match Json.get "__metadata__" json with
-       | Just (Json.Object fields) ->
-           V.concatMap (\(k, v) -> match Json.asString v with | Just s -> [(k, s)] | None -> []) fields
-       | _ -> [])
+  | Ok json -> (size, json)
+
+-- The safetensors file `source` with string `metadata` in its header (any it
+-- had replaced), written to `path`, which it is renamed over; `source` is
+-- removed.
+fun withMetadata (source : String) (metadata : [(String, String)]) (path : String) =
+  let (size, header) = headerOf source in
+  let fields = V.filter (\(k, _) -> k != "__metadata__") (match Json.asObject header with | Just fs -> fs | None -> []) in
+  let meta = Json.jObject (V.map (\(k, v) -> (k, Json.jString v)) metadata) in
+  let text = Json.render (Json.jObject (if V.isEmpty metadata then fields else V.pushFront fields ("__metadata__", meta))) in
+  -- Padded with spaces so the tensors start 8-byte aligned, as the format
+  -- recommends; their offsets count from where they start, so they stand.
+  let padded = S.concat text (S.repeat " " ((8 - S.byteLength text % 8) % 8)) in
+  let length = bytesSetU64LE (bytesOf (V.replicate 8 0)) 0 (S.byteLength padded) in
+  let head = "${path}.head" in
+  let partial = "${path}.partial" in
+  let _ = ok (writeBytes (head, bytesConcat length (S.toBytes padded))) in
+  let _ =
+    shell
+      "{ cat ${quote head} && tail -c +${show (9 + size)} ${quote source}; } > ${quote partial} && mv ${quote partial} ${quote path} && rm -f ${quote head} ${quote source}"
+  in ()
+
+-- The string metadata of a safetensors file.
+fun metadataOf (path : String) =
+  match Json.get "__metadata__" (snd (headerOf path)) with
+  | Just (Json.Object fields) ->
+      V.concatMap (\(k, v) -> match Json.asString v with | Just s -> [(k, s)] | None -> []) fields
+  | _ -> []
 
 -- --- tests -------------------------------------------------------------------
 
@@ -146,5 +165,24 @@ use Std.Test (assertEq)
        got
        (Ok ((["a", "b"], [2, 2], [1.0, 2.5, 0.0 - 3.0, 4.0], [0.5, 0.25, 0.125]), [("step", "12")]))
        "names, shapes, values and metadata"
+
+@test fun savingAgainReplacesTheFileAndItsMetadata () =
+  let dir = "target/test-safetensors" in
+  let _ = createDirAll dir in
+  let path = "${dir}/again.safetensors" in
+  let got =
+    toResult (\() ->
+      T.run (\() ->
+        T.scope (\() ->
+          let _ = save path [("step", "1"), ("format", "x")] [("a", T.fromFloats [3] [1.0, 2.0, 3.0])] in
+          -- Integers are saved as float32, as they always were.
+          let _ = save path [("step", "2")] [("a", T.fromInts [2] [7, 8]), ("b", T.zeros [2, 2])] in
+          let first = metadataOf path in
+          let _ = save "${dir}/bare.safetensors" [] [("c", T.ones [1])] in
+          let w = T.openWeights path in
+          let answer = (T.weightNames w, T.dtype (T.storedWeight w "a"), T.toFloats (T.weight w "a")) in
+          let _ = T.closeWeights w in
+          (answer, first, metadataOf "${dir}/bare.safetensors"))))
+  in assertEq got (Ok ((["a", "b"], Dtype.Float32, [7.0, 8.0]), [("step", "2")], [])) "the second file, its metadata, and none"
 
 use Std.Exn (toResult)
