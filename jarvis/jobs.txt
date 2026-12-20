@@ -55,3 +55,6 @@ t2i-mem-1 now until grep -q '"step":100,' runs/t2i-probe/metrics.jsonl 2>/dev/nu
 t2i-latents-2 sh meadow run . -- latents data/captions-256 /home/hf/Qwen-Image/vae batch=16 flips=1
 t2i-probe-2 sh meadow run . -- train-t2i configs/t2i-250m-256-probe.json
 t2i-mem-2 now until grep -q '"step":100,' runs/t2i-probe/metrics.jsonl 2>/dev/null; do sleep 60; done; nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv; free -g; df -h /home
+t2i-probe-3 sh rm -rf runs/t2i-probe && meadow run . -- train-t2i configs/t2i-250m-256-probe.json
+t2i-mem-3 now until grep -q '"step":60,' runs/t2i-probe/metrics.jsonl 2>/dev/null || [ -f /home/jobs/t2i-probe-3.exit ]; do sleep 30; done; nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv; free -g
+t2i-probe-4 sh grep -q '"step":300,' runs/t2i-probe/metrics.jsonl 2>/dev/null || meadow run . -- train-t2i configs/t2i-250m-256-probe-32.json
