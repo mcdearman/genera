@@ -1,0 +1,598 @@
+-- QwenVision: the vision tower of Qwen2.5-VL (transformers'
+-- `Qwen2_5_VisionTransformerPretrainedModel`) and the image processing in
+-- front of it (`Qwen2VLImageProcessor`), as Qwen-Image-Edit's text encoder
+-- reads its source image.
+--
+-- **Processing.** The image is resized, with Pillow's bicubic filter, to
+-- sides that are multiples of 28 (`smartResize`: the nearest multiples,
+-- rounding half to even as Python does, then scaled into [min_pixels,
+-- max_pixels]), scaled to [0, 1], normalized with CLIP's mean and std, and
+-- cut into 14 x 14 patches. Patches come in 2 x 2 blocks (the units the
+-- merger later fuses into one token), block-major; each patch is its 3
+-- channels of 14 x 14 pixels, repeated for the 2 frames of the temporal patch
+-- (an image is a clip of one frame shown twice), 1176 values.
+--
+-- **The tower.** `depth` (32) pre-norm blocks of width `hidden_size` (1280):
+--
+-- - the patch embedding is a Conv3d with kernel = stride = (2, 14, 14) and no
+--   bias, which on a flattened patch is a linear layer by the kernel reshaped;
+-- - **window attention**: tokens are reordered so that each window of 4 x 4
+--   merge units (`window_size` 112 pixels / 14 / 2) is contiguous, windows in
+--   row-major order, cut short at the image's right and bottom edges; most
+--   blocks attend within a window, those in `fullatt_block_indexes` (7, 15,
+--   23, 31) over the whole image. Here a window is a block-diagonal mask;
+-- - **2-D rope**: a head's first half turns with the patch's row, its second
+--   with its column (frequencies 1/10000^(2i/(head/2))), `rotate_half` style,
+--   in float32;
+-- - RMSNorms (eps 1e-6, float32 inside, cast back before the weight), fused
+--   qkv with bias, output projection with bias, a SwiGLU MLP with biases;
+-- - the **merger**: an RMSNorm, then each 2 x 2 unit's four tokens
+--   concatenated (4 * 1280) through linear, exact GELU, linear to
+--   `out_hidden_size` (3584, the language model's width); then the window
+--   order is undone.
+--
+-- The answer is one embedding per merge unit, row-major over the
+-- (height / 28) x (width / 28) grid: what replaces the prompt's image-pad
+-- tokens.
+--
+-- Weights are read under the published checkpoint's names (`visual.*`) or
+-- transformers 5's (`model.visual.*`), in the dtype asked for.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.String as S
+use Std.Bool (not)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Num.Float as F
+use Std.Num.Int (max, min)
+use Std.Exn (throw)
+use Std.Json as Json
+use Std.Json (Json)
+use Std.Tuple (fst, snd)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Fields as J
+use Hub as Hub
+use Resample as Resample
+use QwenText as QwenText
+
+-- --- configuration -----------------------------------------------------------
+
+@pub
+record Config = {
+  depth : Int,
+  dim : Int,
+  hidden : Int,
+  heads : Int,
+  headSize : Int,
+  outDim : Int,
+  patch : Int,
+  temporal : Int,
+  merge : Int,
+  window : Int,
+  fullAttention : Vector Int,
+  channels : Int,
+  theta : Float
+}
+
+-- The tower's shape, from a Qwen2.5-VL `config.json` (its `vision_config`).
+@pub
+@terminating
+configOf : Json -> Config ! Abort
+configOf json =
+  if False then configOf json else
+  let v = case Json.get "vision_config" json of
+        Just c -> c
+        Nothing -> json
+  in
+  let dim = J.int (J.field "hidden_size" v) in
+  let heads = J.int (J.field "num_heads" v) in
+  let theta = case Json.get "rope_parameters" v of
+        Just params -> J.floatOr 10000.0 "rope_theta" params
+        Nothing -> J.floatOr 10000.0 "rope_theta" v
+  in
+  let config = Config {
+        depth = J.int (J.field "depth" v),
+        dim = dim,
+        hidden = J.int (J.field "intermediate_size" v),
+        heads = heads,
+        headSize = dim / heads,
+        outDim = J.int (J.field "out_hidden_size" v),
+        patch = J.intOr 14 "patch_size" v,
+        temporal = J.intOr 2 "temporal_patch_size" v,
+        merge = J.intOr 2 "spatial_merge_size" v,
+        window = J.intOr 112 "window_size" v,
+        fullAttention = (case Json.get "fullatt_block_indexes" v of { Just xs -> J.ints xs; Nothing -> V.empty }),
+        channels = J.intOr 3 "in_channels" v,
+        theta = theta
+      }
+  in
+  if J.textOr "silu" "hidden_act" v != "silu" then abort "qwen vision: only the SiLU MLP is supported"
+  else if dim % heads != 0 or config.headSize % 4 != 0 then abort ("qwen vision: head size " ++ S.fromInt dim ++ " / " ++ S.fromInt heads ++ " must be a multiple of 4")
+  else config
+
+-- The image processor's settings.
+@pub
+record Processor = {
+  patch : Int,
+  temporal : Int,
+  merge : Int,
+  minPixels : Int,
+  maxPixels : Int,
+  mean : List Float,
+  std : List Float,
+  rescale : Float
+}
+
+floatsOr : List Float -> String -> Json -> List Float ! Abort
+floatsOr fallback name json = case Json.get name json of
+  Just xs -> V.toList (V.map (\(j : Json) -> J.float j) (J.items xs))
+  Nothing -> fallback
+
+-- The image processor's settings, from a `preprocessor_config.json`.
+@pub
+@terminating
+processorOf : Json -> Processor ! Abort
+processorOf json =
+  if False then processorOf json else
+  let size = case Json.get "size" json of
+        Just s -> s
+        Nothing -> json
+  in
+  Processor {
+    patch = J.intOr 14 "patch_size" json,
+    temporal = J.intOr 2 "temporal_patch_size" json,
+    merge = J.intOr 2 "merge_size" json,
+    minPixels = J.intOr (J.intOr 3136 "shortest_edge" size) "min_pixels" json,
+    maxPixels = J.intOr (J.intOr 12845056 "longest_edge" size) "max_pixels" json,
+    mean = floatsOr (0.48145466 :: 0.4578275 :: 0.40821073 :: Nil) "image_mean" json,
+    std = floatsOr (0.26862954 :: 0.26130258 :: 0.27577711 :: Nil) "image_std" json,
+    rescale = J.floatOr (1.0 / 255.0) "rescale_factor" json
+  }
+
+-- --- weights -----------------------------------------------------------------
+
+prefixOf : Hub.Source -> String ! Abort
+prefixOf source =
+  if Hub.has source "visual.patch_embed.proj.weight" then "visual."
+  else if Hub.has source "model.visual.patch_embed.proj.weight" then "model.visual."
+  else abort ("qwen vision: " ++ Hub.Source.dir source ++ " has no vision tower (visual.patch_embed.proj.weight)")
+
+blockNames : Int -> List String
+blockNames i =
+  let b = "blocks." ++ S.fromInt i in
+  let linears = "attn.qkv" :: "attn.proj" :: "mlp.gate_proj" :: "mlp.up_proj" :: "mlp.down_proj" :: Nil in
+  (b ++ ".norm1.weight") :: (b ++ ".norm2.weight")
+    :: L.concatMap (\(p : String) -> (b ++ "." ++ p ++ ".weight") :: (b ++ "." ++ p ++ ".bias") :: Nil) linears
+
+allBlockNames : Int -> Int -> List String
+allBlockNames i n = if i >= n then Nil else L.append (blockNames i) (allBlockNames (i + 1) n)
+
+-- Every weight the tower reads, without the prefix.
+@pub
+weightNames : Config -> List String
+weightNames config =
+  "patch_embed.proj.weight" :: L.append (allBlockNames 0 config.depth)
+    ("merger.ln_q.weight" :: "merger.mlp.0.weight" :: "merger.mlp.0.bias" :: "merger.mlp.2.weight" :: "merger.mlp.2.bias" :: Nil)
+
+@pub
+record Linear = { w : Tensor, b : Tensor }
+
+@pub
+record Block = {
+  norm1 : Tensor,
+  norm2 : Tensor,
+  qkv : Linear,
+  proj : Linear,
+  gate : Linear,
+  up : Linear,
+  down : Linear,
+  -- Whether the block attends over the whole image, not a window.
+  full : Bool
+}
+
+@pub
+record Model = {
+  config : Config,
+  dtype : Dtype,
+  device : Device,
+  patchEmbed : Tensor,
+  blocks : List Block,
+  mergerNorm : Tensor,
+  merger1 : Linear,
+  merger2 : Linear
+}
+
+-- Where the weights are read from, and how.
+record Reader = { source : Hub.Source, readDtype : Dtype, readDevice : Device, prefix : String }
+
+get : Reader -> String -> Tensor ! T.Torch
+get r name = T.scope (\(u : ()) -> T.keep (Hub.get r.source r.readDtype r.readDevice (r.prefix ++ name)))
+
+lin : Reader -> String -> Linear ! T.Torch
+lin r name =
+  let w = get r (name ++ ".weight") in
+  let b = get r (name ++ ".bias") in
+  Linear { w = w, b = b }
+
+@terminating
+blockOf : Reader -> Config -> Int -> Block ! T.Torch
+blockOf r config i =
+  if False then blockOf r config i else
+  let at = "blocks." ++ S.fromInt i ++ "." in
+  let norm1 = get r (at ++ "norm1.weight") in
+  let norm2 = get r (at ++ "norm2.weight") in
+  let qkv = lin r (at ++ "attn.qkv") in
+  let proj = lin r (at ++ "attn.proj") in
+  let gate = lin r (at ++ "mlp.gate_proj") in
+  let up = lin r (at ++ "mlp.up_proj") in
+  let down = lin r (at ++ "mlp.down_proj") in
+  Block {
+    norm1 = norm1, norm2 = norm2, qkv = qkv, proj = proj, gate = gate, up = up, down = down,
+    full = V.any (\(j : Int) -> j == i) config.fullAttention
+  }
+
+@terminating
+blocksOf : Reader -> Config -> Int -> List Block ! T.Torch
+blocksOf r config i =
+  if i >= config.depth then Nil
+  else
+    let b = blockOf r config i in
+    b :: blocksOf r config (i + 1)
+
+-- The tower in `dir` (Qwen-Image-Edit's `text_encoder/`), its weights in
+-- `dtype` on `device`, belonging to the caller's scope.
+@pub
+@terminating
+load : String -> Dtype -> Device -> Model ! {T.Torch, Fs, Abort}
+load dir dtype device =
+  if False then load dir dtype device else
+  let config = configOf (Hub.config dir) in
+  let source = Hub.open dir in
+  let r = Reader { source = source, readDtype = dtype, readDevice = device, prefix = prefixOf source } in
+  let patchSize = config.channels * Config.temporal config * Config.patch config * Config.patch config in
+  let patchEmbed = T.scope (\(u : ()) -> T.keep (T.reshape (config.dim :: patchSize :: Nil) (get r "patch_embed.proj.weight"))) in
+  let blocks = blocksOf r config 0 in
+  let mergerNorm = get r "merger.ln_q.weight" in
+  let merger1 = lin r "merger.mlp.0" in
+  let merger2 = lin r "merger.mlp.2" in
+  let u = Hub.close source in
+  Model {
+    config = config, dtype = dtype, device = device, patchEmbed = patchEmbed, blocks = blocks,
+    mergerNorm = mergerNorm, merger1 = merger1, merger2 = merger2
+  }
+
+-- --- image processing --------------------------------------------------------
+
+-- Python's `round`: halves go to the even neighbour.
+@pub
+roundHalfEven : Float -> Int
+roundHalfEven x =
+  let f = floor x in
+  let d = x - toFloat f in
+  if d > 0.5 then f + 1 else if d < 0.5 then f else if f % 2 == 0 then f else f + 1
+
+-- transformers' `smart_resize`: the (height, width) an image is resized to,
+-- both multiples of `factor` (28), its area within [minPixels, maxPixels].
+@pub
+smartResize : Int -> Int -> Int -> Int -> Int -> (Int, Int) ! Abort
+smartResize factor minPixels maxPixels height width =
+  let h = toFloat height in
+  let w = toFloat width in
+  let big = if height > width then h else w in
+  let small = if height > width then w else h in
+  if big / small > 200.0 then abort ("qwen vision: aspect ratio " ++ J.floatText (big / small) ++ " is over 200")
+  else
+    let hBar = roundHalfEven (h / toFloat factor) * factor in
+    let wBar = roundHalfEven (w / toFloat factor) * factor in
+    if hBar * wBar > maxPixels then
+      let beta = F.sqrt (h * w / toFloat maxPixels) in
+      (max factor (floor (h / beta / toFloat factor) * factor), max factor (floor (w / beta / toFloat factor) * factor))
+    else if hBar * wBar < minPixels then
+      let beta = F.sqrt (toFloat minPixels / (h * w)) in
+      (F.ceil (h * beta / toFloat factor) * factor, F.ceil (w * beta / toFloat factor) * factor)
+    else (hBar, wBar)
+
+-- `n` copies of `t`.
+copies : Int -> Tensor -> List Tensor
+copies n t = if n <= 0 then Nil else t :: copies (n - 1) t
+
+-- The tower's input for `image` (3, H, W), 8-bit values: the patches
+-- (gridH * gridW, 3 * 2 * 14 * 14) in float32, and the grid (gridH, gridW)
+-- of 14-pixel patches.
+@pub
+@terminating
+preprocess : Processor -> Tensor -> (Tensor, (Int, Int)) ! {T.Torch, Abort}
+preprocess settings image =
+  if False then preprocess settings image else
+  let p = Processor.patch settings in
+  let m = Processor.merge settings in
+  let temporal = Processor.temporal settings in
+  let factor = p * m in
+  case smartResize factor settings.minPixels settings.maxPixels (T.size image 1) (T.size image 2) of
+    (height, width) ->
+      let gridH = height / p in
+      let gridW = width / p in
+      let pixels = T.scope (\(u : ()) ->
+            let resized = Resample.resize Resample.Filter.Bicubic height width image in
+            let mean = T.to (T.device image) (T.fromFloats (3 :: 1 :: 1 :: Nil) settings.mean) in
+            let std = T.to (T.device image) (T.fromFloats (3 :: 1 :: 1 :: Nil) settings.std) in
+            let normed = T.div (T.sub (T.mulScalar settings.rescale resized) mean) std in
+            -- (C, gh/m, m, p, gw/m, m, p) -> (gh/m, gw/m, m, m, C, p, p)
+            let blocks = T.permute (1 :: 4 :: 2 :: 5 :: 0 :: 3 :: 6 :: Nil) (T.reshape (3 :: gridH / m :: m :: p :: gridW / m :: m :: p :: Nil) normed) in
+            let frames = T.cat 5 (copies temporal (T.unsqueeze 5 blocks)) in
+            T.keep (T.reshape (gridH * gridW :: 3 * temporal * p * p :: Nil) frames))
+      in (pixels, (gridH, gridW))
+
+-- --- windows and positions ---------------------------------------------------
+
+-- The units of window (wr, wc), row-major.
+inWindow : Int -> Int -> Int -> Int -> Int -> Vector Int
+inWindow units uh uw wr wc =
+  V.concatMap
+    (\(r : Int) -> V.map (\(c : Int) -> r * uw + c) (V.range (wc * units) (min uw ((wc + 1) * units))))
+    (V.range (wr * units) (min uh ((wr + 1) * units)))
+
+-- The window order of the merge units of a gridH x gridW patch grid
+-- (`get_vision_window_index`), for windows of `window` pixels, merge units of
+-- `merge` x `merge` patches and patches of `patch` pixels: each unit's index,
+-- window by window, and the window each of them is in.
+@pub
+@terminating
+windows : Int -> Int -> Int -> Int -> Int -> (Vector Int, Vector Int)
+windows window merge patch gridH gridW =
+  if False then windows window merge patch gridH gridW else
+  let units = window / merge / patch in
+  let uh = gridH / merge in
+  let uw = gridW / merge in
+  let across = (uw + units - 1) / units in
+  let down = (uh + units - 1) / units in
+  let all = V.concatMap (\(wr : Int) -> V.map (\(wc : Int) -> (wr * across + wc, inWindow units uh uw wr wc)) (V.range 0 across)) (V.range 0 down) in
+  (V.concatMap (\(kw : (Int, Vector Int)) -> snd kw) all, V.concatMap (\(kw : (Int, Vector Int)) -> V.map (\(u : Int) -> fst kw) (snd kw)) all)
+
+-- The rotary cosines and sines (tokens, headSize) of the patches, in the
+-- window order `order` of their merge units.
+@terminating
+rotary : Model -> Int -> Vector Int -> (Tensor, Tensor) ! T.Torch
+rotary model gridW order =
+  if False then rotary model gridW order else
+  let c = model.config in
+  let m = Config.merge c in
+  let uw = gridW / m in
+  let quarter = c.headSize / 4 in
+  let inverse = T.fromFloats (1 :: quarter :: Nil)
+        (V.toList (V.map (\(i : Int) -> 1.0 / F.pow c.theta (toFloat (2 * i) / toFloat (c.headSize / 2))) (V.range 0 quarter)))
+  in
+  -- Each unit's m x m patches, row-major inside it.
+  let positions = V.concatMap
+        (\(u : Int) -> V.concatMap (\(i : Int) -> V.map (\(j : Int) -> ((u / uw) * m + i, (u % uw) * m + j)) (V.range 0 m)) (V.range 0 m))
+        order
+  in
+  let count = V.length positions in
+  let rows = T.fromFloats (count :: 1 :: Nil) (V.toList (V.map (\(p : (Int, Int)) -> toFloat (fst p)) positions)) in
+  let columns = T.fromFloats (count :: 1 :: Nil) (V.toList (V.map (\(p : (Int, Int)) -> toFloat (snd p)) positions)) in
+  let half = T.cat 1 (T.mul rows inverse :: T.mul columns inverse :: Nil) in
+  let both = T.cat 1 (half :: half :: Nil) in
+  (T.to model.device (T.cos both), T.to model.device (T.sin both))
+
+-- --- the tower ---------------------------------------------------------------
+
+linear : Linear -> Tensor -> Tensor ! T.Torch
+linear l x = T.linear l.w (Just l.b) x
+
+-- q * cos + rotate_half(q) * sin, in float32, for `t` (tokens, heads, headSize)
+-- and tables (tokens, headSize).
+rotate : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+rotate cos sin t =
+  let half = T.size t 2 / 2 in
+  let x = T.cast T.Float32 t in
+  let turned = T.cat 2 (T.neg (T.narrow 2 half half x) :: T.narrow 2 0 half x :: Nil) in
+  T.cast (T.dtype t) (T.add (T.mul x (T.unsqueeze 1 cos)) (T.mul turned (T.unsqueeze 1 sin)))
+
+-- Part i of the fused (tokens, 3, heads, headSize), turned or not, as
+-- (1, heads, tokens, headSize).
+part : Tensor -> Int -> Tensor ! T.Torch
+part qkv i = T.squeeze 1 (T.narrow 1 i 1 qkv)
+
+asHeads : Tensor -> Tensor ! T.Torch
+asHeads t = T.unsqueeze 0 (T.transpose 0 1 t)
+
+@terminating
+attention : Model -> Block -> Tensor -> Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+attention model block cos sin mask x =
+  if False then attention model block cos sin mask x else
+  T.scope (\(u : ()) ->
+    let c = model.config in
+    let n = T.size x 0 in
+    let qkv = T.reshape (n :: 3 :: c.heads :: c.headSize :: Nil) (linear block.qkv x) in
+    let q = asHeads (rotate cos sin (part qkv 0)) in
+    let k = asHeads (rotate cos sin (part qkv 1)) in
+    let v = asHeads (part qkv 2) in
+    let out = if block.full then T.attention False q k v else T.attentionMasked False mask q k v in
+    T.keep (linear block.proj (T.reshape (n :: c.dim :: Nil) (T.transpose 0 1 (T.squeeze 0 out)))))
+
+mlp : Block -> Tensor -> Tensor ! T.Torch
+mlp block x = T.scope (\(u : ()) -> T.keep (linear block.down (T.mul (T.silu (linear block.gate x)) (linear block.up x))))
+
+eps : Float
+eps = 0.000001
+
+@terminating
+step : Model -> Tensor -> Tensor -> Tensor -> Block -> Tensor -> Tensor ! T.Torch
+step model cos sin mask block x =
+  if False then step model cos sin mask block x else
+  let next = T.scope (\(u : ()) ->
+        let x1 = T.add x (attention model block cos sin mask (QwenText.rmsNorm eps block.norm1 x)) in
+        T.keep (T.add x1 (mlp block (QwenText.rmsNorm eps block.norm2 x1))))
+  in
+  let v = T.free x in
+  next
+
+throughBlocks : Model -> Tensor -> Tensor -> Tensor -> List Block -> Tensor -> Tensor ! T.Torch
+throughBlocks model cos sin mask Nil x = x
+throughBlocks model cos sin mask (b :: rest) x = throughBlocks model cos sin mask rest (step model cos sin mask b x)
+
+placedOf : Vector Int -> HashMap Int Int
+placedOf order = V.foldl (\(m : HashMap Int Int) (iu : (Int, Int)) -> H.insert (snd iu) (fst iu) m) H.empty (V.zip (V.range 0 (V.length order)) order)
+
+-- Where each unit went: the inverse of `order`.
+inverseOrder : Vector Int -> List Int
+inverseOrder order =
+  let placed = placedOf order in
+  V.toList (V.map (\(u : Int) -> case H.lookup u placed of { Just i -> i; Nothing -> 0 }) (V.range 0 (V.length order)))
+
+-- The embeddings (gridH * gridW / merge^2, outDim) of `pixels` (gridH *
+-- gridW, 1176), as `preprocess` makes them, one per merge unit in row-major
+-- order. In the model's dtype, belonging to the caller's scope.
+@pub
+@terminating
+forward : Model -> Tensor -> (Int, Int) -> Tensor ! T.Torch
+forward model pixels grid =
+  if False then forward model pixels grid else
+  case grid of
+    (gridH, gridW) ->
+      let c = model.config in
+      let m = Config.merge c in
+      let unit = m * m in
+      let n = gridH * gridW in
+      if T.size pixels 0 != n then throw ("qwen vision: " ++ S.fromInt (T.size pixels 0) ++ " patches for a " ++ S.fromInt gridH ++ " x " ++ S.fromInt gridW ++ " grid")
+      else if gridH % m != 0 or gridW % m != 0 then throw ("qwen vision: a " ++ S.fromInt gridH ++ " x " ++ S.fromInt gridW ++ " grid is not whole merge units")
+      else
+        T.noGrad (\(u : ()) -> T.scope (\(v : ()) ->
+          case windows c.window m (Config.patch c) gridH gridW of
+            (order, windowOf) ->
+              let units = V.length order in
+              let device = model.device in
+              let index = T.to device (T.fromInts (units :: Nil) (V.toList order)) in
+              let back = T.to device (T.fromInts (units :: Nil) (inverseOrder order)) in
+              let tables = rotary model gridW order in
+              let ids = T.to device (T.fromInts (n :: Nil) (V.toList (V.concatMap (\(w : Int) -> V.replicate unit w) windowOf))) in
+              let mask = T.eq (T.reshape (n :: 1 :: Nil) ids) (T.reshape (1 :: n :: Nil) ids) in
+              let embedded = T.linear model.patchEmbed Nothing (T.cast model.dtype (T.to device pixels)) in
+              let x0 = T.reshape (n :: c.dim :: Nil) (T.indexSelect 0 index (T.reshape (units :: unit :: c.dim :: Nil) embedded)) in
+              let x = throughBlocks model (fst tables) (snd tables) mask model.blocks x0 in
+              let normed = QwenText.rmsNorm eps model.mergerNorm x in
+              let merged = linear model.merger2 (T.gelu (linear model.merger1 (T.reshape (units :: unit * c.dim :: Nil) normed))) in
+              T.keep (T.indexSelect 0 back merged)))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+use Sys as Sys
+
+fixtures : String
+fixtures = "tests/fixtures/qwen_vision"
+
+li : List Int -> List Int
+li xs = xs
+
+torch : {a : Type} -> ((u : ()) -> a ! {T.Torch, Fs, Console, Abort}) -> Result String a ! {Process, Fs, Console, Abort}
+torch body = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope body))
+
+largest : Tensor -> Float ! T.Torch
+largest t = T.item (T.amax (T.abs (T.cast T.Float32 t)))
+
+-- How many of `ids` are `k`.
+countOf : Vector Int -> Int -> Int
+countOf ids k = V.length (V.filter (\(i : Int) -> i == k) ids)
+
+@test
+windowsAsTransformers : () -> () ! Test
+windowsAsTransformers () =
+  -- A 10 x 12 patch grid is 5 x 6 merge units; windows of 4 x 4 units:
+  -- 16, 8, 4 and 2 units.
+  case windows 112 2 14 10 12 of
+    (order, ids) ->
+      let u = assertEq (V.toList (V.take order 6)) (li #[0, 1, 2, 3, 6, 7]) "the first window starts row-major" in
+      let v = assertEq (V.toList (V.drop order 24)) (li #[24, 25, 26, 27, 28, 29]) "the last windows" in
+      assertEq (countOf ids 0 :: countOf ids 1 :: countOf ids 2 :: countOf ids 3 :: Nil) (li #[16, 8, 4, 2]) "window sizes"
+
+@test
+smartResizesAsTransformers : () -> () ! {Test, Abort}
+smartResizesAsTransformers () =
+  let r = smartResize 28 3136 12845056 in
+  assertEq
+    (r 150 170 :: r 1024 1024 :: r 42 42 :: r 1000 70 :: r 20 30 :: r 4000 5000 :: Nil)
+    ((140, 168) :: (1036, 1036) :: (56, 56) :: (1008, 56) :: (56, 84) :: (3192, 4004) :: Nil)
+    "transformers' smart_resize"
+
+@test
+processesAsTheImageProcessor : () -> () ! {Test, Process, Fs, Console, Abort}
+processesAsTheImageProcessor () =
+  let start = Sys.fromStart () in
+  if not (exists "/home/user/refs/qwen-image-edit/processor/preprocessor_config.json") then ()
+  else
+    let settings = processorOf (J.load "/home/user/refs/qwen-image-edit/processor/preprocessor_config.json") in
+    let got = torch (\(u : ()) ->
+          let expected = Hub.open fixtures in
+          let source = T.permute (2 :: 0 :: 1 :: Nil) (Hub.get expected T.Float32 T.Cpu "source") in
+          let want = Hub.get expected T.Float32 T.Cpu "pixel_values" in
+          let c = Hub.close expected in
+          case preprocess settings source of
+            (pixels, grid) ->
+              let worst = largest (T.sub pixels want) in
+              let p = putStrLn ("qwen vision processing: max abs error " ++ J.floatText worst) in
+              (grid, T.shape pixels, worst < 0.00001))
+    in assertEq got (Ok ((10, 12), li #[120, 1176], True)) "the processor's patches, to float32 rounding"
+
+@test
+matchesTransformers : () -> () ! {Test, Process, Fs, Console, Abort}
+matchesTransformers () =
+  let start = Sys.fromStart () in
+  let got = torch (\(u : ()) ->
+        let model = load (fixtures ++ "/model") T.Float32 T.Cpu in
+        let expected = Hub.open fixtures in
+        let pixels = Hub.get expected T.Float32 T.Cpu "pixel_values" in
+        let want = Hub.get expected T.Float32 T.Cpu "vision" in
+        let c = Hub.close expected in
+        let out = forward model pixels (10, 12) in
+        let worst = largest (T.sub out want) in
+        let scale = largest want in
+        let p = putStrLn ("qwen vision: max abs error " ++ J.floatText worst ++ ", max abs value " ++ J.floatText scale ++ ", relative " ++ J.floatText (worst / scale)) in
+        (T.shape out, worst <= 0.00001 * scale))
+  in assertEq got (Ok (li #[30, 112], True)) "transformers' tower output, to 1e-5 of its largest value"
+
+-- In bfloat16, as the GPU runs it: near the float32 reference.
+@test
+nearTransformersInBFloat16 : () -> () ! {Test, Process, Fs, Console, Abort}
+nearTransformersInBFloat16 () =
+  let start = Sys.fromStart () in
+  let got = torch (\(u : ()) ->
+        let model = load (fixtures ++ "/model") T.BFloat16 T.Cpu in
+        let expected = Hub.open fixtures in
+        let pixels = Hub.get expected T.Float32 T.Cpu "pixel_values" in
+        let want = Hub.get expected T.Float32 T.Cpu "vision" in
+        let c = Hub.close expected in
+        let out = forward model pixels (10, 12) in
+        let worst = largest (T.sub (T.cast T.Float32 out) want) in
+        let scale = largest want in
+        let p = putStrLn ("qwen vision, bfloat16: max abs error " ++ J.floatText worst ++ " against float32, relative " ++ J.floatText (worst / scale)) in
+        (T.dtype out, worst <= 0.03 * scale))
+  in assertEq got (Ok (T.BFloat16, True)) "within 3% of the float32 reference"
+
+storedOf : List (String, Json) -> HashMap String () -> HashMap String ()
+storedOf Nil m = m
+storedOf ((n, j) :: rest) m = storedOf rest (H.insert n () m)
+
+@test
+realWeightNamesExist : () -> () ! {Test, Console, Fs, Abort}
+realWeightNamesExist () =
+  let dir = "/home/user/refs/qwen-image-edit/text_encoder" in
+  if not (isDir dir) then putStrLn ("qwen vision: " ++ dir ++ " is absent; skipping the weight-name check")
+  else
+    let index = J.load (dir ++ "/model.safetensors.index.json") in
+    let stored = case Json.asObject (J.field "weight_map" index) of
+          Just entries -> storedOf (V.toList entries) H.empty
+          Nothing -> H.empty
+    in
+    let config = configOf (Hub.config dir) in
+    let wanted = L.map (\(n : String) -> "visual." ++ n) (weightNames config) in
+    let u = assertEq (config.depth, config.dim, config.heads, config.outDim, V.toList config.fullAttention) (32, 1280, 16, 3584, li #[7, 15, 23, 31]) "Qwen2.5-VL-7B's tower" in
+    assertEq (L.filter (\(n : String) -> not (H.member n stored)) wanted, L.length wanted) (Nil, 390) "every weight read is stored"
