@@ -1,0 +1,600 @@
+-- LatentDit: the text-to-image transformer, an MMDiT (SD3, FLUX, Qwen-Image)
+-- on Qwen-Image's VAE latents.
+--
+-- - **Tokens.** The latent (16, 32, 32) of a 256 px image is cut into 2 x 2
+--   patches, 256 image tokens of 64 values. The text tokens are a frozen
+--   language model's hidden states (`TextEncoder`), RMS-normalized with a
+--   learned scale and projected to the model's width.
+-- - **Two streams, one attention** (SD3's MMDiT). Every block has its own
+--   weights for text and for image tokens (norms, modulation, QKV, output,
+--   MLP), and the two sequences attend jointly: their queries, keys and
+--   values are concatenated, text first, and padding text tokens are masked
+--   out as keys. The last block computes only the text's keys and values,
+--   since nothing reads its text output (SD3's `context_pre_only`; SD3 still
+--   makes the text's queries there, which only costs).
+-- - **adaLN-Zero** (DiT): the timestep's embedding plus the pooled text (the
+--   masked mean of its states, through an MLP) set a shift, scale and gate
+--   around each stream's attention and MLP; gates start at zero, so every
+--   block starts as the identity, and the output layer starts at zero.
+-- - **Positions.** 2D rotary positions on the image tokens' queries and keys
+--   (half of each head turns with the row, half with the column, as in
+--   `Dit`). Text tokens get none: the language model has already put each
+--   token's place in the sentence into its state, and SD3 likewise adds no
+--   positions to its text stream.
+-- - **QK-norm** (RMS, per head) and **SwiGLU** MLPs.
+--
+-- Under bfloat16 autocast the residual streams stay in float32: the patch and
+-- text projections are cast up, and each block's update is added in float32.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.Json (Json)
+use Std.String as S
+use Std.Bool (not)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Num.Float as F
+use Std.Tuple (fst, snd)
+use Std.Exn (Exn, throw)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Nn as Nn
+use Fields as J
+
+-- The shape of a model; `textDim` is the text encoder's width.
+@pub
+record Config = {
+  latentSize : Int,
+  channels : Int,
+  patch : Int,
+  dim : Int,
+  depth : Int,
+  heads : Int,
+  hidden : Int,
+  textDim : Int,
+  frequencies : Int,
+  ropeBase : Float
+}
+
+-- The shape of a model, from a config's `model` object; `textDim` is the
+-- text encoder's width.
+@pub
+@terminating
+configOf : Json -> Int -> Config ! Abort
+configOf json textDim =
+  if False then configOf json textDim else
+  let dim = J.int (J.field "dim" json) in
+  let heads = J.int (J.field "heads" json) in
+  let config = Config {
+        latentSize = J.intOr 32 "latent_size" json,
+        channels = J.intOr 16 "channels" json,
+        patch = J.intOr 2 "patch" json,
+        dim = dim,
+        depth = J.int (J.field "depth" json),
+        heads = heads,
+        hidden = J.intOr (((8 * dim / 3) + 63) / 64 * 64) "hidden" json,
+        textDim = textDim,
+        frequencies = 256,
+        ropeBase = J.floatOr 10000.0 "rope_base" json
+      }
+  in
+  if dim % heads != 0 then abort "latent dit: dim ${S.fromInt dim} is not a multiple of heads ${S.fromInt heads}"
+  else if (dim / heads) % 4 != 0 then abort "latent dit: a head's size must be a multiple of 4 for 2D rotary positions"
+  else if config.latentSize % config.patch != 0 then abort "latent dit: patch ${S.fromInt config.patch} does not divide ${S.fromInt config.latentSize}"
+  else if config.depth < 1 then abort "latent dit: depth must be at least 1"
+  else config
+
+-- The rotary angles, and a placeholder for the weights the last block's text
+-- stream lacks.
+@pub
+record Constants = { cos : Tensor, sin : Tensor, none : Tensor }
+
+-- Positions as a (tokens, 1) column, `f` of each token's index.
+positionsBy : (Int -> Int) -> Int -> Tensor ! T.Torch
+positionsBy f tokens = T.fromFloats (tokens :: 1 :: Nil) (V.toList (V.map (\(n : Int) -> toFloat (f n)) (V.range 0 tokens)))
+
+twice : Tensor -> Tensor ! T.Torch
+twice a = T.cat 1 (a :: a :: Nil)
+
+@terminating
+constantsFor : Config -> Device -> Constants ! T.Torch
+constantsFor config device =
+  if False then constantsFor config device else
+  let grid = config.latentSize / config.patch in
+  let tokens = grid * grid in
+  let headSize = config.dim / config.heads in
+  let axis = headSize / 2 in
+  let count = axis / 2 in
+  let inverse = T.fromFloats (1 :: count :: Nil) (V.toList (V.map (\(i : Int) -> F.pow config.ropeBase (0.0 - 2.0 * toFloat i / toFloat axis)) (V.range 0 count))) in
+  let anglesY = T.mul (positionsBy (\(n : Int) -> n / grid) tokens) inverse in
+  let anglesX = T.mul (positionsBy (\(n : Int) -> n % grid) tokens) inverse in
+  let angles = T.cat 1 (twice anglesY :: twice anglesX :: Nil) in
+  Constants {
+    cos = Nn.constant device (T.cos angles),
+    sin = Nn.constant device (T.sin angles),
+    none = Nn.constant device (T.zeros (1 :: Nil))
+  }
+
+-- One stream of a block: everything when `full`, or only what makes keys
+-- and values (the last block's text).
+@pub
+record Stream = {
+  full : Bool,
+  modW : Tensor, modB : Tensor,
+  qkvW : Tensor, qkvB : Tensor,
+  qNorm : Tensor, kNorm : Tensor,
+  outW : Tensor, outB : Tensor,
+  gateW : Tensor, upW : Tensor,
+  downW : Tensor, downB : Tensor
+}
+
+@pub
+record Block = { image : Stream, text : Stream }
+
+@pub
+record Model = {
+  config : Config,
+  device : Device,
+  constants : Constants,
+  patchW : Tensor, patchB : Tensor,
+  textNorm : Tensor, textW : Tensor, textB : Tensor,
+  timeInW : Tensor, timeInB : Tensor,
+  timeOutW : Tensor, timeOutB : Tensor,
+  pooledInW : Tensor, pooledInB : Tensor,
+  pooledOutW : Tensor, pooledOutB : Tensor,
+  blocks : List Block,
+  finalModW : Tensor, finalModB : Tensor,
+  outW : Tensor, outB : Tensor
+}
+
+-- A fresh stream, its weights drawn in the order Meadow drew them.
+@terminating
+streamOf : Config -> Device -> Tensor -> Bool -> Stream ! T.Torch
+streamOf config device none full =
+  if False then streamOf config device none full else
+  let d = config.dim in
+  let headSize = d / config.heads in
+  let modW = Nn.zerosParam device ((if full then 6 else 2) * d :: d :: Nil) in
+  let modB = Nn.zerosParam device ((if full then 6 else 2) * d :: Nil) in
+  -- The last text stream makes keys and values only.
+  let qkvW = Nn.linearParam device ((if full then 3 else 2) * d) d in
+  let qkvB = Nn.zerosParam device ((if full then 3 else 2) * d :: Nil) in
+  let qNorm = if full then Nn.onesParam device (headSize :: Nil) else none in
+  let kNorm = Nn.onesParam device (headSize :: Nil) in
+  let outW = if full then Nn.linearParam device d d else none in
+  let outB = if full then Nn.zerosParam device (d :: Nil) else none in
+  let gateW = if full then Nn.linearParam device config.hidden d else none in
+  let upW = if full then Nn.linearParam device config.hidden d else none in
+  let downW = if full then Nn.linearParam device d config.hidden else none in
+  let downB = if full then Nn.zerosParam device (d :: Nil) else none in
+  Stream {
+    full = full, modW = modW, modB = modB, qkvW = qkvW, qkvB = qkvB, qNorm = qNorm, kNorm = kNorm,
+    outW = outW, outB = outB, gateW = gateW, upW = upW, downW = downW, downB = downB
+  }
+
+@terminating
+newBlocks : Config -> Device -> Tensor -> Int -> List Block ! T.Torch
+newBlocks config device none i =
+  if i >= config.depth then Nil
+  else
+    let image = streamOf config device none True in
+    let text = streamOf config device none (i < config.depth - 1) in
+    Block { image = image, text = text } :: newBlocks config device none (i + 1)
+
+-- A freshly initialized model on `device`.
+@pub
+@terminating
+create : Config -> Device -> Model ! T.Torch
+create config device =
+  if False then create config device else
+  let d = config.dim in
+  let patchSize = config.patch * config.patch * config.channels in
+  let constants = constantsFor config device in
+  let patchW = Nn.linearParam device d patchSize in
+  let patchB = Nn.zerosParam device (d :: Nil) in
+  let textNorm = Nn.onesParam device (config.textDim :: Nil) in
+  let textW = Nn.linearParam device d config.textDim in
+  let textB = Nn.zerosParam device (d :: Nil) in
+  let timeInW = Nn.normalParam device 0.02 (d :: config.frequencies :: Nil) in
+  let timeInB = Nn.zerosParam device (d :: Nil) in
+  let timeOutW = Nn.normalParam device 0.02 (d :: d :: Nil) in
+  let timeOutB = Nn.zerosParam device (d :: Nil) in
+  let pooledInW = Nn.normalParam device 0.02 (d :: config.textDim :: Nil) in
+  let pooledInB = Nn.zerosParam device (d :: Nil) in
+  let pooledOutW = Nn.normalParam device 0.02 (d :: d :: Nil) in
+  let pooledOutB = Nn.zerosParam device (d :: Nil) in
+  let blocks = newBlocks config device (Constants.none constants) 0 in
+  let finalModW = Nn.zerosParam device (2 * d :: d :: Nil) in
+  let finalModB = Nn.zerosParam device (2 * d :: Nil) in
+  let outW = Nn.zerosParam device (patchSize :: d :: Nil) in
+  let outB = Nn.zerosParam device (patchSize :: Nil) in
+  Model {
+    config = config, device = device, constants = constants,
+    patchW = patchW, patchB = patchB, textNorm = textNorm, textW = textW, textB = textB,
+    timeInW = timeInW, timeInB = timeInB, timeOutW = timeOutW, timeOutB = timeOutB,
+    pooledInW = pooledInW, pooledInB = pooledInB, pooledOutW = pooledOutW, pooledOutB = pooledOutB,
+    blocks = blocks, finalModW = finalModW, finalModB = finalModB, outW = outW, outB = outB
+  }
+
+-- A stream's parameters, by the names they are saved under.
+streamParameters : String -> Stream -> List (String, Tensor)
+streamParameters prefix s =
+  let at = \(n : String) -> prefix ++ "." ++ n in
+  let kv = (at "mod.weight", Stream.modW s) :: (at "mod.bias", Stream.modB s)
+        :: (at "attn.qkv.weight", Stream.qkvW s) :: (at "attn.qkv.bias", Stream.qkvB s)
+        :: (at "attn.k_norm.weight", Stream.kNorm s) :: Nil
+  in
+  let rest = (at "attn.q_norm.weight", Stream.qNorm s) :: (at "attn.out.weight", Stream.outW s) :: (at "attn.out.bias", Stream.outB s)
+        :: (at "mlp.gate.weight", Stream.gateW s) :: (at "mlp.up.weight", Stream.upW s)
+        :: (at "mlp.down.weight", Stream.downW s) :: (at "mlp.down.bias", Stream.downB s) :: Nil
+  in
+  if Stream.full s then L.append kv rest else kv
+
+blocksParameters : Int -> List Block -> List (String, Tensor)
+blocksParameters i Nil = Nil
+blocksParameters i (b :: rest) =
+  let at = "blocks." ++ S.fromInt i in
+  L.append (streamParameters (at ++ ".image") (Block.image b)) (L.append (streamParameters (at ++ ".text") (Block.text b)) (blocksParameters (i + 1) rest))
+
+-- Every parameter, by the name it is saved under.
+@pub
+parameters : Model -> List (String, Tensor)
+parameters model =
+  let front = ("patch.weight", Model.patchW model) :: ("patch.bias", Model.patchB model)
+        :: ("text.norm.weight", Model.textNorm model) :: ("text.proj.weight", Model.textW model) :: ("text.proj.bias", Model.textB model)
+        :: ("time.in.weight", Model.timeInW model) :: ("time.in.bias", Model.timeInB model)
+        :: ("time.out.weight", Model.timeOutW model) :: ("time.out.bias", Model.timeOutB model)
+        :: ("pooled.in.weight", Model.pooledInW model) :: ("pooled.in.bias", Model.pooledInB model)
+        :: ("pooled.out.weight", Model.pooledOutW model) :: ("pooled.out.bias", Model.pooledOutB model) :: Nil
+  in
+  let back = ("final.mod.weight", Model.finalModW model) :: ("final.mod.bias", Model.finalModB model)
+        :: ("final.out.weight", Model.outW model) :: ("final.out.bias", Model.outB model) :: Nil
+  in L.append front (L.append (blocksParameters 0 (Model.blocks model)) back)
+
+-- The tensor named `name` in `m`.
+@pub
+named : HashMap String Tensor -> String -> Tensor ! Exn String
+named m name = case H.lookup name m of
+  Just t -> t
+  Nothing -> throw ("latent dit: no parameter named " ++ name)
+
+@terminating
+rebuiltStream : HashMap String Tensor -> Tensor -> String -> Stream -> Stream ! Exn String
+rebuiltStream m none prefix s =
+  if False then rebuiltStream m none prefix s else
+  let at = \(n : String) -> named m (prefix ++ "." ++ n) in
+  let full = Stream.full s in
+  let opt = \(n : String) -> if full then at n else none in
+  Stream {
+    full = full, modW = at "mod.weight", modB = at "mod.bias", qkvW = at "attn.qkv.weight", qkvB = at "attn.qkv.bias",
+    qNorm = opt "attn.q_norm.weight", kNorm = at "attn.k_norm.weight",
+    outW = opt "attn.out.weight", outB = opt "attn.out.bias", gateW = opt "mlp.gate.weight",
+    upW = opt "mlp.up.weight", downW = opt "mlp.down.weight", downB = opt "mlp.down.bias"
+  }
+
+rebuiltBlocks : HashMap String Tensor -> Tensor -> Int -> List Block -> List Block ! Exn String
+rebuiltBlocks m none i Nil = Nil
+rebuiltBlocks m none i (b :: rest) =
+  let at = "blocks." ++ S.fromInt i in
+  let image = rebuiltStream m none (at ++ ".image") (Block.image b) in
+  let text = rebuiltStream m none (at ++ ".text") (Block.text b) in
+  Block { image = image, text = text } :: rebuiltBlocks m none (i + 1) rest
+
+-- The same model with the parameters in `m`, by name (checkpoints, EMA
+-- copies).
+@pub
+@terminating
+rebuild : Model -> HashMap String Tensor -> Model ! Exn String
+rebuild model m =
+  if False then rebuild model m else
+  Model {
+    config = Model.config model, device = Model.device model, constants = Model.constants model,
+    patchW = named m "patch.weight", patchB = named m "patch.bias",
+    textNorm = named m "text.norm.weight", textW = named m "text.proj.weight", textB = named m "text.proj.bias",
+    timeInW = named m "time.in.weight", timeInB = named m "time.in.bias",
+    timeOutW = named m "time.out.weight", timeOutB = named m "time.out.bias",
+    pooledInW = named m "pooled.in.weight", pooledInB = named m "pooled.in.bias",
+    pooledOutW = named m "pooled.out.weight", pooledOutB = named m "pooled.out.bias",
+    blocks = rebuiltBlocks m (Constants.none (Model.constants model)) 0 (Model.blocks model),
+    finalModW = named m "final.mod.weight", finalModB = named m "final.mod.bias",
+    outW = named m "final.out.weight", outB = named m "final.out.bias"
+  }
+
+copies : List (String, Tensor) -> HashMap String Tensor -> HashMap String Tensor ! T.Torch
+copies Nil m = m
+copies ((name, t) :: rest) m = copies rest (H.insert name (T.scope (\(u : ()) -> T.keep (T.clone (T.detach t)))) m)
+
+-- A copy with tensors of its own that record no gradient: the EMA's start.
+@pub
+copy : Model -> Model ! T.Torch
+copy model = rebuild model (copies (parameters model) H.empty)
+
+@pub
+parameterCount : Model -> Int ! T.Torch
+parameterCount model = L.foldl (\(n : Int) (p : (String, Tensor)) -> n + T.numel (snd p)) 0 (parameters model)
+
+-- --- the forward pass --------------------------------------------------------
+
+@pub
+timeFeatures : Model -> Tensor -> Tensor ! T.Torch
+timeFeatures model t =
+  let half = Config.frequencies (Model.config model) / 2 in
+  let inverse = T.to (Model.device model) (T.fromFloats (1 :: half :: Nil) (V.toList (V.map (\(i : Int) -> F.exp (0.0 - 9.210340371976184 * toFloat i / toFloat half)) (V.range 0 half)))) in
+  let angles = T.mul (T.unsqueeze 1 (T.mulScalar 1000.0 t)) inverse in
+  T.cat 1 (T.cos angles :: T.sin angles :: Nil)
+
+-- The mean of each caption's real token states, (batch, textDim) in float32;
+-- zeros for a caption with none (a dropped one).
+@pub
+pooled : Tensor -> Tensor -> Tensor ! T.Torch
+pooled text mask =
+  let m = T.unsqueeze 2 (T.cast T.Float32 mask) in
+  let total = T.sumDim 1 (T.mul (T.cast T.Float32 text) m) in
+  T.div total (T.addScalar 1.0 (T.relu (T.addScalar (0.0 - 1.0) (T.sumDim 1 m))))
+
+@pub
+@terminating
+conditioning : Model -> Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+conditioning model t text mask =
+  if False then conditioning model t text mask else
+  let time = T.linear (Model.timeOutW model) (Just (Model.timeOutB model)) (T.silu (T.linear (Model.timeInW model) (Just (Model.timeInB model)) (timeFeatures model t))) in
+  let caption = T.linear (Model.pooledOutW model) (Just (Model.pooledOutB model)) (T.silu (T.linear (Model.pooledInW model) (Just (Model.pooledInB model)) (pooled text mask))) in
+  T.cast T.Float32 (T.add time caption)
+
+-- Turn the halves of a segment: (-second, first).
+halfTurn : Int -> Tensor -> Tensor ! T.Torch
+halfTurn quarter seg = T.cat 3 (T.neg (T.narrow 3 quarter quarter seg) :: T.narrow 3 0 quarter seg :: Nil)
+
+-- In the queries' own dtype (bfloat16 under autocast), not float32.
+like : Tensor -> Tensor -> Tensor ! T.Torch
+like t c = if T.dtype t == T.Float32 then c else T.cast (T.dtype t) c
+
+rotate : Model -> Tensor -> Tensor ! T.Torch
+rotate model t =
+  let axis = T.size t 3 / 2 in
+  let quarter = axis / 2 in
+  let turned = T.cat 3 (halfTurn quarter (T.narrow 3 0 axis t) :: halfTurn quarter (T.narrow 3 axis axis t) :: Nil) in
+  let constants = Model.constants model in
+  T.add (T.mul t (like t (Constants.cos constants))) (T.mul turned (like t (Constants.sin constants)))
+
+layerNorm : Model -> Tensor -> Tensor ! T.Torch
+layerNorm model x = T.layerNormWith 0.000001 (Config.dim (Model.config model) :: Nil) Nothing Nothing x
+
+-- RMS normalization of each head's queries or keys, computed in float32 and
+-- answered in their dtype.
+qkNorm : Tensor -> Tensor -> Tensor ! T.Torch
+qkNorm weight x =
+  let normed = Nn.rmsNorm weight (T.cast T.Float32 x) in
+  if T.dtype x == T.Float32 then normed else T.cast (T.dtype x) normed
+
+-- Part `i` of the stacked (batch, tokens, parts, heads, size) projections, as
+-- (batch, heads, tokens, size).
+part : Tensor -> Int -> Tensor ! T.Torch
+part all i = T.transpose 1 2 (T.squeeze 2 (T.narrow 2 i 1 all))
+
+turnIf : Model -> Bool -> Tensor -> Tensor ! T.Torch
+turnIf model roped t = if roped then rotate model t else t
+
+-- A stream's queries, keys and values (batch, heads, tokens, headSize),
+-- QK-normed, and turned by their positions if `roped`; a stream that is not
+-- `full` makes no queries (`Nothing`).
+@terminating
+qkv : Model -> Stream -> Bool -> Tensor -> (Maybe Tensor, Tensor, Tensor) ! T.Torch
+qkv model s roped x =
+  if False then qkv model s roped x else
+  let batch = T.size x 0 in
+  let tokens = T.size x 1 in
+  let heads = Config.heads (Model.config model) in
+  let size = Config.dim (Model.config model) / heads in
+  let parts = if Stream.full s then 3 else 2 in
+  let all = T.reshape (batch :: tokens :: parts :: heads :: size :: Nil) (T.linear (Stream.qkvW s) (Just (Stream.qkvB s)) x) in
+  let k = turnIf model roped (qkNorm (Stream.kNorm s) (part all (parts - 2))) in
+  let q = if Stream.full s then Just (turnIf model roped (qkNorm (Stream.qNorm s) (part all 0))) else Nothing in
+  (q, k, part all (parts - 1))
+
+mlp : Stream -> Tensor -> Tensor ! T.Torch
+mlp s x = T.linear (Stream.downW s) (Just (Stream.downB s)) (T.mul (T.silu (T.linear (Stream.gateW s) Nothing x)) (T.linear (Stream.upW s) Nothing x))
+
+merge : Model -> Tensor -> Tensor ! T.Torch
+merge model out = T.reshape (T.size out 0 :: T.size out 2 :: Config.dim (Model.config model) :: Nil) (T.transpose 1 2 out)
+
+-- `x` plus the gated attention output and then the gated MLP of a stream,
+-- whose modulation `m` is in `n` chunks.
+@terminating
+streamUpdate : Model -> Stream -> Tensor -> Int -> Tensor -> Tensor -> Tensor ! T.Torch
+streamUpdate model s m n x attended =
+  if False then streamUpdate model s m n x attended else
+  let x1 = T.add x (T.mul (T.unsqueeze 1 (Nn.chunk n 2 m)) (T.linear (Stream.outW s) (Just (Stream.outB s)) attended)) in
+  T.add x1 (T.mul (T.unsqueeze 1 (Nn.chunk n 5 m)) (mlp s (Nn.modulate (Nn.chunk n 3 m) (Nn.chunk n 4 m) (layerNorm model x1))))
+
+-- One block: both streams' attention, jointly, then their MLPs.
+@pub
+@terminating
+block : Model -> Tensor -> Tensor -> Block -> (Tensor, Tensor) -> (Tensor, Tensor) ! {T.Torch, Abort}
+block model c attnMask b state =
+  if False then block model c attnMask b state else
+  case state of
+    (image, text) ->
+      let si = Block.image b in
+      let st = Block.text b in
+      let mi = T.linear (Stream.modW si) (Just (Stream.modB si)) c in
+      let mt = T.linear (Stream.modW st) (Just (Stream.modB st)) c in
+      let nt = if Stream.full st then 6 else 2 in
+      let ai = qkv model si True (Nn.modulate (Nn.chunk 6 0 mi) (Nn.chunk 6 1 mi) (layerNorm model image)) in
+      let at = qkv model st False (Nn.modulate (Nn.chunk nt 0 mt) (Nn.chunk nt 1 mt) (layerNorm model text)) in
+      case (ai, at) of
+        ((qi, ki, vi), (qt, kt, vt)) ->
+          let n = T.size text 1 in
+          let imageQueries = case qi of
+                Just q -> q
+                Nothing -> abort "latent dit: the image stream makes queries"
+          in
+          -- Text queries too, unless nothing reads the text's output.
+          let queries = case qt of
+                Just q -> T.cat 2 (q :: imageQueries :: Nil)
+                Nothing -> imageQueries
+          in
+          let skip = case qt of
+                Just _ -> n
+                Nothing -> 0
+          in
+          let out = T.attentionMasked False attnMask queries (T.cat 2 (kt :: ki :: Nil)) (T.cat 2 (vt :: vi :: Nil)) in
+          let image2 = streamUpdate model si mi 6 image (merge model (T.narrow 2 skip (T.size image 1) out)) in
+          if not (Stream.full st) then (image2, text)
+          else (image2, streamUpdate model st mt 6 text (merge model (T.narrow 2 0 n out)))
+
+throughBlocks : Model -> Tensor -> Tensor -> List Block -> (Tensor, Tensor) -> (Tensor, Tensor) ! {T.Torch, Abort}
+throughBlocks model c attnMask Nil state = state
+throughBlocks model c attnMask (b :: rest) state = throughBlocks model c attnMask rest (block model c attnMask b state)
+
+-- The predicted velocity (batch, channels, size, size), float32, for noisy
+-- latents `z` at times `t` (batch; 0 is noise, 1 the data), given text states
+-- (batch, tokens, textDim) whose real tokens `mask` (batch, tokens, `Bool`)
+-- marks: a dropped caption is one with no real token.
+@pub
+@terminating
+forward : Model -> Tensor -> Tensor -> Tensor -> Tensor -> Tensor ! {T.Torch, Abort}
+forward model z t text mask =
+  if False then forward model z t text mask else
+  let config = Model.config model in
+  let batch = T.size z 0 in
+  let c = T.silu (conditioning model t text mask) in
+  let image = T.cast T.Float32 (T.linear (Model.patchW model) (Just (Model.patchB model)) (Nn.patchify config.patch z)) in
+  let words = T.cast T.Float32 (T.linear (Model.textW model) (Just (Model.textB model)) (T.rmsNorm (Model.textNorm model) 0.000001 (T.cast T.Float32 text))) in
+  let imageTokens = T.size image 1 in
+  -- Keys: the caption's real tokens and every image token.
+  let everyImage = T.gtScalar 0.5 (T.to (Model.device model) (T.ones (batch :: imageTokens :: Nil))) in
+  let attnMask = T.reshape (batch :: 1 :: 1 :: T.size text 1 + imageTokens :: Nil) (T.cat 1 (mask :: everyImage :: Nil)) in
+  let x = fst (throughBlocks model c attnMask (Model.blocks model) (image, words)) in
+  let m = T.linear (Model.finalModW model) (Just (Model.finalModB model)) c in
+  let out = T.linear (Model.outW model) (Just (Model.outB model)) (Nn.modulate (Nn.chunk 2 0 m) (Nn.chunk 2 1 m) (layerNorm model x)) in
+  T.cast T.Float32 (Nn.unpatchify config.patch config.channels config.latentSize out)
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+li : List Int -> List Int
+li xs = xs
+
+lf : List Float -> List Float
+lf xs = xs
+
+tinyConfig : () -> Config ! Abort
+tinyConfig u = configOf (J.parse "{\"latent_size\": 8, \"channels\": 4, \"patch\": 2, \"dim\": 32, \"depth\": 2, \"heads\": 2}") 12
+
+torch : {a : Type} -> ((u : ()) -> a ! {T.Torch, Abort}) -> Result String a ! {Process, Abort}
+torch body = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope body))
+
+record Inputs = { z : Tensor, times : Tensor, text : Tensor, mask : Tensor }
+
+inputs : () -> Inputs ! T.Torch
+inputs u =
+  let mask = T.gtScalar 0.5 (T.fromFloats (li #[3, 5]) (lf #[1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])) in
+  let z = T.randn (li #[3, 4, 8, 8]) in
+  let times = T.rand (li #[3]) in
+  let text = T.randn (li #[3, 5, 12]) in
+  Inputs { z = z, times = times, text = text, mask = mask }
+
+zero : Tensor -> Bool ! T.Torch
+zero p = T.item (T.sum (T.abs p)) == 0.0
+
+-- Give every zero-initialized weight a value, so every path carries signal.
+perturb : List (String, Tensor) -> () ! T.Torch
+perturb Nil = ()
+perturb ((_, p) :: rest) =
+  let u = if zero p then T.addInPlace 0.05 (T.randn (T.shape p)) p else () in
+  perturb rest
+
+@terminating
+fresh : () -> (List Int, Float, Bool) ! {T.Torch, Abort}
+fresh u =
+  if False then fresh u else
+  let model = create (tinyConfig ()) T.Cpu in
+  let i = inputs () in
+  let out = forward model (Inputs.z i) (Inputs.times i) (Inputs.text i) (Inputs.mask i) in
+  -- 13 shared, 12 per full stream, 5 for the last text stream, 4 final.
+  (T.shape out, T.item (T.sum (T.abs out)), L.length (parameters model) == 13 + 12 * 3 + 5 + 4)
+
+@test
+aFreshModelIsZeroAndNamesEverything : () -> () ! {Test, Process, Abort}
+aFreshModelIsZeroAndNamesEverything () =
+  assertEq (torch (\(u : ()) -> fresh ())) (Ok (li #[3, 4, 8, 8], 0.0, True)) "a velocity per latent, zero at first, every parameter named"
+
+-- Every zero matrix but the output layer's and the modulations' given a
+-- value.
+stirred : List (String, Tensor) -> () ! T.Torch
+stirred Nil = ()
+stirred ((name, p) :: rest) =
+  let u = if T.ndim p == 2 and zero p and name != "final.out.weight" and not (S.contains "mod" name) then T.addInPlace 0.05 (T.randn (T.shape p)) p else () in
+  stirred rest
+
+@terminating
+throughFresh : () -> (Bool, Bool) ! {T.Torch, Abort}
+throughFresh u =
+  if False then throughFresh u else
+  let model = create (tinyConfig ()) T.Cpu in
+  let v = stirred (parameters model) in
+  let i = inputs () in
+  let c = T.silu (conditioning model (Inputs.times i) (Inputs.text i) (Inputs.mask i)) in
+  let image = T.linear (Model.patchW model) (Just (Model.patchB model)) (Nn.patchify 2 (Inputs.z i)) in
+  let words = T.linear (Model.textW model) (Just (Model.textB model)) (T.rmsNorm (Model.textNorm model) 0.000001 (Inputs.text i)) in
+  let attnMask = T.reshape (li #[3, 1, 1, 5 + 16]) (T.cat 1 ((Inputs.mask i) :: T.gtScalar 0.5 (T.ones (li #[3, 16])) :: Nil)) in
+  case Model.blocks model of
+    (b :: _) ->
+      let after = block model c attnMask b (image, words) in
+      (T.allclose 0.000001 (fst after) image, T.allclose 0.000001 (snd after) words)
+    Nil -> (False, False)
+
+-- adaLN-Zero: with the gates at zero every block passes its input through,
+-- whatever its other weights are.
+@test
+zeroGatesMakeEveryBlockTheIdentity : () -> () ! {Test, Process, Abort}
+zeroGatesMakeEveryBlockTheIdentity () =
+  assertEq (torch (\(u : ()) -> throughFresh ())) (Ok (True, True)) "image and text tokens pass through a fresh block"
+
+ungraded : List (String, Tensor) -> List String ! T.Torch
+ungraded Nil = Nil
+ungraded ((name, p) :: rest) = case T.grad p of
+  Just g -> if zero g then name :: ungraded rest else ungraded rest
+  Nothing -> name :: ungraded rest
+
+@terminating
+graded : () -> List String ! {T.Torch, Abort}
+graded u =
+  if False then graded u else
+  let model = create (tinyConfig ()) T.Cpu in
+  let v = perturb (parameters model) in
+  let i = inputs () in
+  let out = forward model (Inputs.z i) (Inputs.times i) (Inputs.text i) (Inputs.mask i) in
+  let w = T.backward (T.mean (T.mul out out)) in
+  ungraded (parameters model)
+
+@test
+gradientsReachEveryParameter : () -> () ! {Test, Process, Abort}
+gradientsReachEveryParameter () =
+  assertEq (torch (\(u : ()) -> graded ())) (Ok Nil) "every parameter has a nonzero gradient"
+
+@terminating
+padding : () -> (Bool, Bool) ! {T.Torch, Abort}
+padding u =
+  if False then padding u else
+  let model = create (tinyConfig ()) T.Cpu in
+  let v = perturb (parameters model) in
+  let i = inputs () in
+  let noise = T.mul (T.randn (li #[3, 5, 12])) (T.unsqueeze 2 (T.addScalar 1.0 (T.neg (T.cast T.Float32 (Inputs.mask i))))) in
+  let a = forward model (Inputs.z i) (Inputs.times i) (Inputs.text i) (Inputs.mask i) in
+  let b = forward model (Inputs.z i) (Inputs.times i) (T.add (Inputs.text i) noise) (Inputs.mask i) in
+  let c = forward model (Inputs.z i) (Inputs.times i) (T.add (Inputs.text i) (T.randn (li #[3, 5, 12]))) (Inputs.mask i) in
+  (T.allclose 0.00001 a b, T.allclose 0.00001 a c)
+
+-- Padding text tokens are not attended to: changing them changes nothing.
+@test
+paddingIsIgnored : () -> () ! {Test, Process, Abort}
+paddingIsIgnored () =
+  assertEq (torch (\(u : ()) -> padding ())) (Ok (True, False)) "padding changes nothing, real tokens do"
