@@ -84,8 +84,11 @@ shell script =
   ...
 ```
 
-The self-call never runs, and `@terminating` says so. This is reported
-upstream. Once it is fixed, the guards come out
+The self-call never runs, and `@terminating` says so. The Rust driver has
+a blow-up of its own, reported upstream with the first: a recursive
+function that calls a chain of functions which each call the next more than
+once (a loop over a transformer's blocks calling `block`). The same guard on
+the function the loop calls avoids it. Once it is fixed, the guards come out
 (`grep -rn "if False then" src/`).
 
 Two other checker costs are avoided the same way, by keeping expressions
