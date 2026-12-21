@@ -20,6 +20,8 @@
 --   idyll run . -- captions configs/collect-captions-256.json  build the captioned dataset
 --   idyll run . -- tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n]
 --                                                             its captions' token ids
+--   idyll run . -- latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n]
+--                                                             its images' VAE latents
 --   idyll run . -- text-model <dir> [vocab=151936] [dim=64] [layers=2] [heads=4] [kv=2] [hidden=128]
 --                                                             a tiny random Qwen2, for CPU runs
 --   idyll run . -- text-check <model dir> [prompt]            the text encoder's likeliest next tokens
@@ -43,14 +45,15 @@ use QwenImage as QwenImage
 use QwenEdit as QwenEdit
 use Captions as Captions
 use TextEncoder as TextEncoder
+use Latents as Latents
 
 usage : String
-usage = "usage: idyll run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | edit-tasks <dataset dir> <out dir> <count> [seed] | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text> | generate <weights dir> <out.png> <prompt> [key=value...] | edit <weights dir> <source.png> <out.png> <instruction> [key=value...] | captions <config.json> | tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n] | text-model <dir> [key=value...] | text-check <model dir> [prompt]"
+usage = "usage: idyll run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | edit-tasks <dataset dir> <out dir> <count> [seed] | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text> | generate <weights dir> <out.png> <prompt> [key=value...] | edit <weights dir> <source.png> <out.png> <instruction> [key=value...] | captions <config.json> | tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n] | latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n] | text-model <dir> [key=value...] | text-check <model dir> [prompt]"
 
 -- The commands that still run through Meadow.
 onMeadow : List String
 onMeadow = #[
-  "latents", "train-t2i", "t2i", "t2i-params"
+  "train-t2i", "t2i", "t2i-params"
 ]
 
 showIds : Vector Int -> String
@@ -85,6 +88,7 @@ command args =
   else if name == "edit" then QwenEdit.command (V.toList (V.drop args 1))
   else if name == "captions" then Captions.collect (V.getOr "" args 1)
   else if name == "tokenize" then Captions.tokenize (V.toList (V.drop args 1))
+  else if name == "latents" then Latents.command (V.toList (V.drop args 1))
   else if name == "text-model" then TextEncoder.randomCommand (V.toList (V.drop args 1))
   else if name == "text-check" then TextEncoder.checkCommand (V.toList (V.drop args 1))
   else if L.any (\(c : String) -> c == name) onMeadow then
