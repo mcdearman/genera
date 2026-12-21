@@ -1,0 +1,204 @@
+-- Safetensors: `.safetensors` files, the format the Torch binding reads with
+-- `openWeights` and Hugging Face publishes weights in: an 8-byte
+-- little-endian header length, a JSON header naming each tensor's dtype, shape
+-- and byte range (and string `__metadata__`), then the tensors' bytes.
+--
+-- `write` joins tensors' bytes from part files under a header made here, for
+-- bytes that are already in files (the collector's photos, `Images.loadRgb`).
+-- `withMetadata` writes a file's header again with string metadata in front
+-- of its tensors' bytes: one copy of the file with `tail`, so the bytes never
+-- pass through Idyll.
+--
+-- Still in Meadow until IdyllTorch is out (docs/idyll-port.md): `save`,
+-- which has the binding's `saveWeights` write tensors and then adds the
+-- metadata with `withMetadata`, and `writeF32`, a tensor's values as a part.
+
+use Std.Json as Json
+use Std.String as S
+use Std.Ffi as Ffi
+use Std.Ffi (Ptr)
+use Std.Bytes (bytesSetU64LE, bytesGetU64LE, bytesConcat, stringToBytes, bytesToString)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Tuple (fst, snd)
+use Std.Num.Nat as N
+use Sys as Sys
+use Sys (quote, shell)
+
+-- A tensor to write: its name, its dtype as safetensors spells it ("F32",
+-- "I64", "U8"), its shape, and the file holding its bytes, row-major,
+-- little-endian.
+@pub
+record Entry = { name : String, dtype : String, shape : List Int, part : String }
+
+@pub
+entry : String -> String -> List Int -> String -> Entry
+entry name dtype shape part = Entry { name = name, dtype = dtype, shape = shape, part = part }
+
+@pub
+ok : {a : Type} -> Result String a -> a ! Abort
+ok r = case r of
+  Ok x -> x
+  Err why -> abort why
+
+-- `xs` as the bytes of their low 8 bits.
+@pub
+bytesOf : List Int -> Array UInt8
+bytesOf xs = arrayFromList (L.map toUInt8 xs)
+
+-- The bytes of `xs` as `width`-byte little-endian integers, through a C
+-- buffer.
+intBytes : Int -> List Int -> Array UInt8 ! {Process, Abort}
+intBytes width xs =
+  let n = L.length xs in
+  ok (Ffi.withBuffer (width * n + 8) (\(p : Ptr) -> case Ffi.writeInts p width xs of
+    Err why -> Err why
+    Ok _ -> case Ffi.readUnsigned p 1 (width * n) of
+      Err why -> Err why
+      Ok bytes -> Ok (bytesOf bytes)))
+
+-- Write integers to `part` as 64-bit integers.
+@pub
+writeI64 : String -> List Int -> () ! {Process, Abort}
+writeI64 part xs = ok (Sys.writeBytes part (intBytes 8 xs))
+
+@pub
+elementSize : String -> Int ! Abort
+elementSize "F32" = 4
+elementSize "I64" = 8
+elementSize "F64" = 8
+elementSize "U8" = 1
+elementSize "BOOL" = 1
+elementSize other = abort "safetensors: no size known for dtype ${other}"
+
+spaces : Int -> String
+spaces n = S.concatAll (L.map (\(i : Int) -> " ") (L.range 0 (N.fromInt n)))
+
+-- `text` padded with spaces so that what follows it starts 8-byte aligned,
+-- as the format recommends, after its 8-byte length: the header's bytes.
+headerBytes : String -> Array UInt8
+headerBytes text =
+  let padded = text ++ spaces ((8 - S.byteLength text % 8) % 8) in
+  bytesConcat (bytesSetU64LE (bytesOf (0 :: 0 :: 0 :: 0 :: 0 :: 0 :: 0 :: 0 :: Nil)) 0 (S.byteLength padded)) (stringToBytes padded)
+
+metadataJson : List (String, String) -> Json.Json
+metadataJson metadata = Json.jObject (V.fromList (L.map (\(kv : (String, String)) -> case kv of { (k, v) -> (k, Json.jString v) }) metadata))
+
+-- The end of each entry's bytes, from the first.
+ends : List Int -> List Int
+ends sizes = L.reverse (L.foldl (\(acc : List Int) (s : Int) -> case acc of { Nil -> s :: Nil; (e :: rest) -> (e + s) :: acc }) Nil sizes)
+
+describe : Entry -> Int -> Int -> (String, Json.Json)
+describe e end size =
+  (e.name, Json.jObject (V.fromList #[
+    ("dtype", Json.jString e.dtype),
+    ("shape", Json.jArray (V.fromList (L.map Json.jInt e.shape))),
+    ("data_offsets", Json.jArray (V.fromList #[Json.jInt (end - size), Json.jInt end]))
+  ]))
+
+-- Write `entries` to `path`, with string `metadata`, then remove the parts.
+@pub
+write : String -> List (String, String) -> List Entry -> () ! {Process, Fs, Time, Abort}
+write path metadata entries =
+  let sizes = L.map (\(e : Entry) -> elementSize e.dtype * L.foldl (\(n : Int) (d : Int) -> n * d) 1 e.shape) entries in
+  let fields = L.zipWith (\(e : Entry) (es : (Int, Int)) -> describe e (fst es) (snd es)) entries (L.zip (ends sizes) sizes) in
+  let text = Json.render (Json.jObject (V.fromList (("__metadata__", metadataJson metadata) :: fields))) in
+  let head = "${path}.head" in
+  let u = ok (Sys.writeBytes head (headerBytes text)) in
+  let parts = S.join " " (L.map (\(e : Entry) -> quote e.part) entries) in
+  let v = shell "cat ${quote head} ${parts} > ${quote "${path}.tmp"} && mv ${quote "${path}.tmp"} ${quote path} && rm -f ${quote head} ${parts}" in
+  ()
+
+-- The header of the safetensors file at `path`: its length, and its JSON.
+-- Only the header is read: its 8-byte length with `head`, then that many
+-- bytes with `tail | head`, so that a 100 MB shard is never read whole to
+-- learn what is in it.
+@pub
+headerOf : String -> (Int, Json.Json) ! {Process, Fs, Time, Abort}
+headerOf path =
+  let start = "${path}.head" in
+  let u = shell "head -c 8 ${quote path} > ${quote start}" in
+  let first = ok (Sys.readBytes start) in
+  let size = toInt (bytesGetU64LE first 0) in
+  let v = shell "tail -c +9 ${quote path} | head -c ${S.fromInt size} > ${quote start}" in
+  let bytes = ok (Sys.readBytes start) in
+  let w = removeFile start in
+  case Json.parse (bytesToString bytes) of
+    Err why -> abort "safetensors: ${path}: ${why}"
+    Ok json -> (size, json)
+
+-- The safetensors file `source` with string `metadata` in its header (any it
+-- had replaced), written to `path`, which it is renamed over; `source` is
+-- removed.
+@pub
+withMetadata : String -> List (String, String) -> String -> () ! {Process, Fs, Time, Abort}
+withMetadata source metadata path =
+  let header = headerOf source in
+  let size = fst header in
+  let all = case Json.asObject (snd header) of
+        Just fs -> V.toList fs
+        Nothing -> Nil
+  in
+  let fields = L.filter (\(kv : (String, Json.Json)) -> fst kv != "__metadata__") all in
+  let kept = case metadata of
+        Nil -> fields
+        _ -> ("__metadata__", metadataJson metadata) :: fields
+  in
+  let text = Json.render (Json.jObject (V.fromList kept)) in
+  -- The tensors' offsets count from where they start, so they stand.
+  let head = "${path}.head" in
+  let partial = "${path}.partial" in
+  let u = ok (Sys.writeBytes head (headerBytes text)) in
+  let v = shell "{ cat ${quote head} && tail -c +${S.fromInt (9 + size)} ${quote source}; } > ${quote partial} && mv ${quote partial} ${quote path} && rm -f ${quote head} ${quote source}" in
+  ()
+
+-- The string metadata of a safetensors file.
+@pub
+metadataOf : String -> List (String, String) ! {Process, Fs, Time, Abort}
+metadataOf path = case Json.get "__metadata__" (snd (headerOf path)) of
+  Nothing -> Nil
+  Just meta -> case Json.asObject meta of
+    Nothing -> Nil
+    Just fields ->
+      L.filterMap
+        (\(kv : (String, Json.Json)) -> case kv of
+          (k, v) -> case Json.asString v of
+            Just s -> Just (k, s)
+            Nothing -> Nothing)
+        (V.toList fields)
+
+-- --- tests -------------------------------------------------------------------
+--
+-- Meadow's `whatIsSavedIsReadBack` and `savingAgainReplacesTheFileAndItsMetadata`
+-- save tensors, and move here with `save`.
+
+use Std.Test (assertEq)
+
+@test
+partsAreJoinedUnderTheirHeader : () -> () ! {Test, Process, Fs, Time, Abort}
+partsAreJoinedUnderTheirHeader () =
+  let dir = "target/test-safetensors" in
+  let u = createDirAll dir in
+  let path = "${dir}/parts.safetensors" in
+  let w = ok (Sys.writeBytes "${dir}/pixels.part" (bytesOf (1 :: 2 :: 3 :: 4 :: 5 :: 6 :: Nil))) in
+  let x = writeI64 "${dir}/labels.part" (7 :: (0 - 1) :: Nil) in
+  let y = write path (("source", "a test") :: Nil) (entry "images" "U8" (2 :: 3 :: Nil) "${dir}/pixels.part" :: entry "labels" "I64" (2 :: Nil) "${dir}/labels.part" :: Nil) in
+  let header = headerOf path in
+  let bytes = ok (Sys.readBytes path) in
+  let u1 = assertEq (metadataOf path) (("source", "a test") :: Nil) "the metadata" in
+  let u2 = assertEq (fst header % 8, exists "${dir}/pixels.part") (0, False) "an aligned header, and the parts gone" in
+  let stored = L.drop (N.fromInt (8 + fst header)) (L.map toInt (arrayToList bytes)) in
+  assertEq stored (1 :: 2 :: 3 :: 4 :: 5 :: 6 :: 7 :: 0 :: 0 :: 0 :: 0 :: 0 :: 0 :: 0 :: 255 :: 255 :: 255 :: 255 :: 255 :: 255 :: 255 :: 255 :: Nil) "the parts' bytes, in order"
+
+@test
+metadataIsReplaced : () -> () ! {Test, Process, Fs, Time, Abort}
+metadataIsReplaced () =
+  let dir = "target/test-safetensors" in
+  let u = createDirAll dir in
+  let w = ok (Sys.writeBytes "${dir}/one.part" (bytesOf (9 :: 8 :: 7 :: 6 :: Nil))) in
+  let x = write "${dir}/m.safetensors" (("step", "1") :: ("format", "x") :: Nil) (entry "a" "F32" (1 :: Nil) "${dir}/one.part" :: Nil) in
+  let y = withMetadata "${dir}/m.safetensors" (("step", "2") :: Nil) "${dir}/n.safetensors" in
+  let u1 = assertEq (metadataOf "${dir}/n.safetensors", exists "${dir}/m.safetensors") (("step", "2") :: Nil, False) "the new metadata, and the source gone" in
+  let bytes = L.map toInt (arrayToList (ok (Sys.readBytes "${dir}/n.safetensors"))) in
+  assertEq (L.drop (N.fromInt (L.length bytes - 4)) bytes) (9 :: 8 :: 7 :: 6 :: Nil) "the tensor's bytes, kept"

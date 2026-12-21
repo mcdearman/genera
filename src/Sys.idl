@@ -1,0 +1,186 @@
+-- Sys: what Genera needs of the operating system that Idyll's world does not
+-- offer yet, done by calling C's library through `Std.Ffi`. Each is a
+-- stopgap, requested upstream (docs/idyll-port.md), to be replaced by the
+-- standard library's own when it comes:
+--
+-- - running a command and taking its output and status (Meadow's `run`):
+--   `system(3)`, with the output sent to files and read back;
+-- - bytes to and from files (Meadow's `readBytes`, `writeBytes`): `fopen`,
+--   `fread`, `fwrite`, through a buffer of C's;
+-- - a file's size (Meadow's `metadata`): `fseek` and `ftell`;
+-- - the current directory (Meadow's `Process.currentDir`): `getcwd(3)`.
+
+use Std.Ffi as Ffi
+use Std.Ffi (Arg, Ptr)
+use Std.Bytes (bytesLength)
+use Std.Collections.List as L
+use Std.String as S
+
+-- --- C's library ---------------------------------------------------------------
+
+libc : () -> Ffi.Library ! {Process, Abort}
+libc u = case Ffi.open "libc.so.6" of
+  Ok lib -> lib
+  Err why -> abort "sys: cannot open libc: ${why}"
+
+fn : String -> Ffi.Function ! {Process, Abort}
+fn name = case Ffi.function (libc ()) name of
+  Ok f -> f
+  Err why -> abort "sys: no ${name} in libc: ${why}"
+
+callInt : String -> List Arg -> Int ! {Process, Abort}
+callInt name args = case Ffi.callInt (fn name) args of
+  Ok n -> n
+  Err why -> abort "sys: ${name}: ${why}"
+
+callPtr : String -> List Arg -> Ptr ! {Process, Abort}
+callPtr name args = case Ffi.callPtr (fn name) args of
+  Ok p -> p
+  Err why -> abort "sys: ${name}: ${why}"
+
+ok : {a : Type} -> Result String a -> a ! Abort
+ok r = case r of
+  Ok x -> x
+  Err why -> abort why
+
+-- --- commands --------------------------------------------------------------------
+
+-- `t` quoted for the shell: in single quotes, a single quote closed, escaped
+-- and opened again.
+@pub
+quote : String -> String
+quote t = "'${S.join "'\\''" (S.split "'" t)}'"
+
+-- Files for one command's output, unique to this process and moment.
+scratch : () -> String ! {Process, Time}
+scratch u = "/tmp/genera-${S.fromInt (currentPid ())}-${S.fromInt (monotonic ())}"
+
+readGone : String -> String ! Fs
+readGone path =
+  let text = orEmpty (readToString path) in
+  let u = removeFile path in
+  text
+
+orEmpty : Result String String -> String
+orEmpty r = case r of
+  Ok t -> t
+  Err _ -> ""
+
+-- Run `program` with `arguments`, as Meadow's `run` does: `Ok` its exit
+-- status, its standard output and its standard error; `Err` if it could not
+-- be started at all.
+@pub
+run : String -> List String -> Result String (Int, String, String) ! {Process, Fs, Time, Abort}
+run program arguments =
+  let base = scratch () in
+  let line = S.join " " (L.map quote (program :: arguments)) in
+  let status = callInt "system" (Arg.String "${line} > ${quote "${base}.out"} 2> ${quote "${base}.err"} < /dev/null" :: Nil) in
+  let out = readGone "${base}.out" in
+  let err = readGone "${base}.err" in
+  -- A wait status: the exit code is its second byte, and a signal its low bits.
+  if status < 0 then Err "cannot start ${program}"
+  else if status % 256 != 0 then Ok (128 + status % 128, out, err)
+  else Ok (status / 256, out, err)
+
+-- Run a shell command, aborting with its error output if it fails; its
+-- standard output.
+@pub
+shell : String -> String ! {Process, Fs, Time, Abort}
+shell script = case run "sh" ("-c" :: script :: Nil) of
+  Err why -> abort "sh: ${why}"
+  Ok (code, out, err) ->
+    if code == 0 then out
+    else abort "sh exited ${S.fromInt code}: ${S.trim err}\n  in: ${script}"
+
+-- --- bytes -------------------------------------------------------------------------
+
+-- Write `bytes` to the file at `path`, replacing it.
+@pub
+writeBytes : String -> Array UInt8 -> Result String () ! {Process, Abort}
+writeBytes path bytes =
+  let n = bytesLength bytes in
+  Ffi.withBuffer (n + 8) (\(p : Ptr) ->
+    case Ffi.writeInts p 1 (L.map (\(b : UInt8) -> toInt b) (arrayToList bytes)) of
+      Err why -> Err why
+      Ok _ ->
+        let f = callPtr "fopen" (Arg.String path :: Arg.String "wb" :: Nil) in
+        if Ffi.isNull f then Err "cannot write ${path}"
+        else
+          let wrote = callInt "fwrite" (Arg.Ptr p :: Arg.Int 1 :: Arg.Int n :: Arg.Ptr f :: Nil) in
+          let closed = callInt "fclose" (Arg.Ptr f :: Nil) in
+          if wrote != n or closed != 0 then Err "cannot write ${path}: ${S.fromInt wrote} of ${S.fromInt n} bytes" else Ok ())
+
+-- The size of an open file, leaving it at its end.
+sizeOf : Ptr -> Int ! {Process, Abort}
+sizeOf f =
+  let u = callInt "fseek" (Arg.Ptr f :: Arg.Int 0 :: Arg.Int 2 :: Nil) in
+  callInt "ftell" (Arg.Ptr f :: Nil)
+
+-- The size of the file at `path`, in bytes, if there is one to open.
+@pub
+fileSize : String -> Result String Int ! {Process, Abort}
+fileSize path =
+  let f = callPtr "fopen" (Arg.String path :: Arg.String "rb" :: Nil) in
+  if Ffi.isNull f then Err "cannot open ${path}"
+  else
+    let n = sizeOf f in
+    let u = callInt "fclose" (Arg.Ptr f :: Nil) in
+    if n < 0 then Err "cannot tell the size of ${path}" else Ok n
+
+-- The bytes of the file at `path`.
+@pub
+readBytes : String -> Result String (Array UInt8) ! {Process, Abort}
+readBytes path =
+  let f = callPtr "fopen" (Arg.String path :: Arg.String "rb" :: Nil) in
+  if Ffi.isNull f then Err "cannot open ${path}"
+  else
+    let n = sizeOf f in
+    let u = callInt "fseek" (Arg.Ptr f :: Arg.Int 0 :: Arg.Int 0 :: Nil) in
+    let got = Ffi.withBuffer (n + 8) (\(p : Ptr) -> readInto path f n p) in
+    let v = callInt "fclose" (Arg.Ptr f :: Nil) in
+    got
+
+-- `n` bytes of the open file `f` (of `path`), through the buffer `p`.
+readInto : String -> Ptr -> Int -> Ptr -> Result String (Array UInt8) ! {Process, Abort}
+readInto path f n p =
+  let read = callInt "fread" (Arg.Ptr p :: Arg.Int 1 :: Arg.Int n :: Arg.Ptr f :: Nil) in
+  if read != n then Err "cannot read ${path}: ${S.fromInt read} of ${S.fromInt n} bytes"
+  else case Ffi.readUnsigned p 1 n of
+    Ok xs -> Ok (arrayFromList (L.map toUInt8 xs))
+    Err why -> Err why
+
+-- --- the process -------------------------------------------------------------------
+
+-- The directory the program runs in.
+@pub
+currentDir : () -> String ! {Process, Abort}
+currentDir u = Ffi.withBuffer 4096 (\(p : Ptr) ->
+  let at = callPtr "getcwd" (Arg.Ptr p :: Arg.Int 4096 :: Nil) in
+  if Ffi.isNull at then abort "sys: getcwd failed"
+  else callString p)
+
+-- The NUL-terminated text at `p`, through `strlen`.
+callString : Ptr -> String ! {Process, Abort}
+callString p = Ffi.readText p (callInt "strlen" (Arg.Ptr p :: Nil))
+
+-- --- tests ---------------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+
+@test
+commandsAnswerTheirOutputAndStatus : () -> () ! {Test, Process, Fs, Time, Abort}
+commandsAnswerTheirOutputAndStatus () =
+  let u1 = assertEq (run "sh" ("-c" :: "printf 'a b'; printf oops >&2; exit 3" :: Nil)) (Ok (3, "a b", "oops")) "status, output and errors" in
+  let u2 = assertEq (shell "printf %s it\\'s") "it's" "a shell command's output" in
+  assertEq (quote "it's") "'it'\\''s'" "quoting for the shell"
+
+@test
+bytesGoAndComeBack : () -> () ! {Test, Process, Fs, Abort}
+bytesGoAndComeBack () =
+  let u = createDirAll "target/test-sys" in
+  let path = "target/test-sys/bytes.bin" in
+  let bytes = arrayFromList (L.map toUInt8 (0 :: 1 :: 127 :: 128 :: 255 :: 10 :: Nil)) in
+  let w = ok (writeBytes path bytes) in
+  let u2 = assertEq (fileSize path) (Ok 6) "the size written" in
+  let u3 = assertEq (L.map toInt (arrayToList (ok (readBytes path)))) (0 :: 1 :: 127 :: 128 :: 255 :: 10 :: Nil) "the bytes read back" in
+  assertTrue (S.startsWith "/" (currentDir ())) "the directory is absolute"

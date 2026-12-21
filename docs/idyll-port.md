@@ -4,7 +4,8 @@ Meadow is being archived. Genera moves to [Idyll](https://github.com/meadow-lang
 with the same commands, files and results. Idyll compiles to Cut and runs on
 Meadow's runtimes (Glade, Silo), so the runtime underneath stays the same.
 What changes is the language, the standard library and the Torch binding.
-MeadowTorch becomes IdyllTorch, which a separate session is porting. The
+MeadowTorch becomes IdyllTorch (`mcdearman/IdyllTorch`), which a separate
+session is porting. The
 meadow-lang repositories keep their names, and the organization will later be
 renamed idyll-lang.
 
@@ -68,9 +69,11 @@ only a thin stopgap, in `src/Sys.idl`, until each one lands:
    writes `.idl` too).
 4. `Bpe`: the Qwen2 tokenizer, and the `tokens` command.
 5. `Sys`: the stopgaps above.
-6. `SafetensorsFile`: the parts of `Safetensors` that are only headers and
-   bytes (`write`, `writeI64`, `headerOf`, `withMetadata`, `metadataOf`).
-   `Safetensors.save`, which takes tensors, waits for IdyllTorch.
+6. `Safetensors`, the parts that are only headers and bytes (`write`,
+   `writeI64`, `headerOf`, `withMetadata`, `metadataOf`). `save` and
+   `writeF32`, which take tensors, join the same module once IdyllTorch is
+   out, with the two Meadow tests that save tensors. A module that is part
+   Torch moves the same way: its Torch-free part now, and the rest later.
 7. `Collect`: the `collect` command.
 8. `Server`: progress, job state, routing and the job runner. Only the
    socket listener waits.
@@ -91,10 +94,9 @@ the parity fixtures under `tests/fixtures/`:
 5. `Captions` (tokenizing shards), `TextEncoder`, `Latents`, `LatentDit`,
    `LatentFlow`, `TrainT2I`: the text-to-image pipeline and its commands
 
-The check for IdyllTorch is whether `meadow-lang/IdyllTorch` exists, or
-`meadow-lang/MeadowTorch` serves an `Idyll.toml`. The dependency becomes
-`Torch = { path = "../IdyllTorch" }` (or its git URL), as MeadowTorch's is
-now.
+IdyllTorch will be at `mcdearman/IdyllTorch`. Once it is there, the
+dependency becomes `Torch = { path = "../IdyllTorch" }` (or its git URL), as
+MeadowTorch's is now.
 
 ### Last
 
