@@ -39,10 +39,17 @@ setup() {
   command -v tmux >/dev/null && command -v convert >/dev/null ||
     (apt-get update -qq && apt-get install -y -qq tmux rsync imagemagick curl git >/dev/null)
   [ -x /home/.cargo/bin/cargo ] || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null
-  if ! command -v meadow >/dev/null; then
-    [ -d /home/meadow ] || git clone -q https://github.com/meadow-lang/meadow /home/meadow
-    (cd /home/meadow && git pull -q && scripts/install.sh --no-modify-path) > /home/logs/setup-meadow.log 2>&1 ||
+  # Meadow follows its master branch too: MeadowTorch's main may need a newer
+  # Meadow than the one built here, so it is rebuilt when master has moved.
+  [ -d /home/meadow ] || git clone -q https://github.com/meadow-lang/meadow /home/meadow
+  (cd /home/meadow && git checkout -q -- . && git pull -q) || note "setup: meadow pull failed"
+  mbuilt=$(cat /home/.meadow/meadow.rev 2>/dev/null)
+  mhead=$(git -C /home/meadow rev-parse HEAD)
+  if ! command -v meadow >/dev/null || [ "$mbuilt" != "$mhead" ]; then
+    (cd /home/meadow && scripts/install.sh --no-modify-path) > /home/logs/setup-meadow.log 2>&1 ||
       { note "setup: meadow failed"; tail -20 /home/logs/setup-meadow.log; return 1; }
+    mkdir -p /home/.meadow && echo "$mhead" > /home/.meadow/meadow.rev
+    note "setup: Meadow built at $(git -C /home/meadow log --oneline -1)"
   fi
   # MeadowTorch follows its main branch: pulled at every start, and the shim
   # rebuilt when the checkout moved (or was never built).
