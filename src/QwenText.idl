@@ -229,6 +229,15 @@ load dir dtype device =
   let u = Hub.close source in
   Model { config = config, dtype = dtype, device = device, embed = embed, layers = layers, norm = norm, kvOfHead = kvOfHead }
 
+-- `model` with only `layers` (the text encoder of `TextEncoder` runs the
+-- first few).
+@pub
+withLayers : Model -> List Layer -> Model
+withLayers model layers = Model {
+  config = model.config, dtype = model.dtype, device = model.device, embed = model.embed, layers = layers,
+  norm = model.norm, kvOfHead = model.kvOfHead
+}
+
 -- `x` divided by its root mean square over the last dimension, in float32,
 -- then cast back and scaled by `weight`: transformers' Qwen2RMSNorm.
 @pub
@@ -359,6 +368,8 @@ block model cos sin x layer =
   let x1 = T.add x (attention model layer cos sin (rmsNorm eps layer.inputNorm x)) in
   T.add x1 (mlp layer (rmsNorm eps layer.postNorm x1))
 
+-- `x` through `layers` in turn, with the rotary tables `cos` and `sin`.
+@pub
 blocks : Model -> Tensor -> Tensor -> List Layer -> Tensor -> Tensor ! T.Torch
 blocks model cos sin Nil x = x
 blocks model cos sin (layer :: rest) x = blocks model cos sin rest (block model cos sin x layer)
