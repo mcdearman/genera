@@ -1,0 +1,8 @@
+[package]
+name = "Genera"
+version = "0.1.0"
+
+# Genera in Idyll, beside the Meadow package (Meadow.toml) while the port goes
+# on: `idyll` builds the `.idl` modules in src/, `meadow` the `.mw` ones.
+# docs/idyll-port.md has the plan. The Torch binding, IdyllTorch, joins
+# [dependencies] once it is published.
