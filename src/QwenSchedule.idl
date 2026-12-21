@@ -1,0 +1,180 @@
+-- QwenSchedule: Qwen-Image's sampler, apart from the networks.
+--
+-- Qwen-Image is a rectified flow like Genera's own model, but with the
+-- opposite time convention: sigma = 1 is pure noise and sigma = 0 the image,
+-- and the transformer predicts the velocity (noise - image). Sampling is
+-- Euler steps down a schedule of sigmas, which diffusers'
+-- `FlowMatchEulerDiscreteScheduler` builds from Qwen-Image's scheduler config:
+--
+-- 1. `steps` sigmas evenly from 1 down to 1/steps;
+-- 2. a resolution-dependent shift: sigma <- e^mu / (e^mu + (1/sigma - 1)),
+--    with mu growing linearly with the number of latent patches (more
+--    patches, more redundant pixels, so more time near the noise end);
+-- 3. a stretch so the last sigma lands on `shift_terminal` (0.02);
+-- 4. a final 0.
+--
+-- Latents are 16 channels at 1/8 of the image size, packed 2x2 into tokens of
+-- 64 values for the transformer. Classifier-free guidance ("true CFG", with a
+-- negative prompt) rescales the guided prediction back to the conditional
+-- one's norm per token.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Num.Float as F
+use Std.Num.Int (max)
+use Std.Json (Json)
+use Torch as T
+use Torch (Tensor, Dtype)
+use Fields as J
+use Nn as Nn
+
+-- The scheduler's settings from its `scheduler_config.json`.
+@pub
+record Settings = { baseSeq : Int, maxSeq : Int, baseShift : Float, maxShift : Float, terminal : Float }
+
+@pub
+settingsOf : Json -> Settings ! Abort
+settingsOf json =
+  Settings {
+    baseSeq = J.intOr 256 "base_image_seq_len" json,
+    maxSeq = J.intOr 4096 "max_image_seq_len" json,
+    baseShift = J.floatOr 0.5 "base_shift" json,
+    maxShift = J.floatOr 1.15 "max_shift" json,
+    terminal = J.floatOr 0.0 "shift_terminal" json
+  }
+
+-- The shift for an image of `tokens` latent patches.
+@pub
+mu : Settings -> Int -> Float
+mu settings tokens =
+  let m = (settings.maxShift - settings.baseShift) / toFloat (settings.maxSeq - settings.baseSeq) in
+  toFloat tokens * m + (settings.baseShift - m * toFloat settings.baseSeq)
+
+-- The `steps + 1` sigmas of a run, from 1 down to 0.
+@pub
+@terminating
+sigmas : Settings -> Int -> Int -> Vector Float
+sigmas settings steps tokens =
+  if False then sigmas settings steps tokens else
+  let e = F.exp (mu settings tokens) in
+  let even = V.map (\(i : Int) -> 1.0 - toFloat i * (1.0 - 1.0 / toFloat steps) / toFloat (max 1 (steps - 1))) (V.range 0 steps) in
+  let shifted = V.map (\(s : Float) -> e / (e + (1.0 / s - 1.0))) even in
+  -- One step ends where it starts (sigma 1), so there is nothing to
+  -- stretch: diffusers' formula would divide 0 by 0 there.
+  let stretched = if settings.terminal > 0.0 and steps > 1 then stretch settings.terminal (V.getOr 0.0 shifted (steps - 1)) shifted else shifted in
+  V.pushBack stretched 0.0
+
+stretch : Float -> Float -> Vector Float -> Vector Float
+stretch terminal lastShifted shifted =
+  let scale = (1.0 - lastShifted) / (1.0 - terminal) in
+  V.map (\(s : Float) -> 1.0 - (1.0 - s) / scale) shifted
+
+-- (B, 16, h, w) latents -> (B, h/2 * w/2, 64) tokens, each a 2x2 patch with
+-- its channels first: the order diffusers' `_pack_latents` uses.
+@pub
+pack : Tensor -> Tensor ! T.Torch
+pack latents =
+  let b = T.size latents 0 in
+  let c = T.size latents 1 in
+  let h = T.size latents 2 in
+  let w = T.size latents 3 in
+  let grid = T.reshape (b :: c :: h / 2 :: 2 :: w / 2 :: 2 :: Nil) latents in
+  T.reshape (b :: (h / 2) * (w / 2) :: c * 4 :: Nil) (Nn.permute (0 :: 2 :: 4 :: 1 :: 3 :: 5 :: Nil) grid)
+
+-- The inverse of `pack`, for latents `h` x `w`.
+@pub
+unpack : Int -> Int -> Tensor -> Tensor ! T.Torch
+unpack h w tokens =
+  let b = T.size tokens 0 in
+  let c = T.size tokens 2 / 4 in
+  let grid = T.reshape (b :: h / 2 :: w / 2 :: c :: 2 :: 2 :: Nil) tokens in
+  T.reshape (b :: c :: h :: w :: Nil) (Nn.permute (0 :: 3 :: 1 :: 4 :: 2 :: 5 :: Nil) grid)
+
+-- One Euler step from `sigma` to `next` along the predicted velocity.
+@pub
+step : Float -> Float -> Tensor -> Tensor -> Tensor ! T.Torch
+step sigma next velocity latents = T.add latents (T.mulScalar (next - sigma) velocity)
+
+-- Each token's length, (B, tokens, 1).
+tokenNorm : Tensor -> Tensor ! T.Torch
+tokenNorm t = T.sqrt (T.unsqueeze 2 (T.sumDim 2 (T.mul t t)))
+
+-- True classifier-free guidance: push from the negative prediction toward the
+-- conditional one `scale` times, then give each token the conditional
+-- prediction's norm.
+@pub
+guide : Float -> Tensor -> Tensor -> Tensor ! T.Torch
+guide scale cond uncond =
+  let combined = T.add uncond (T.mulScalar scale (T.sub cond uncond)) in
+  T.mul combined (T.div (tokenNorm cond) (tokenNorm combined))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+li : List Int -> List Int
+li xs = xs
+
+lf : List Float -> List Float
+lf xs = xs
+
+qwenConfig : String
+qwenConfig = "{\"base_image_seq_len\": 256, \"base_shift\": 0.5, \"max_image_seq_len\": 8192, \"max_shift\": 0.9, \"shift_terminal\": 0.02}"
+
+@terminating
+near : Vector Float -> List Float -> Bool
+near a b =
+  if False then near a b else
+  let bv = V.fromList b in
+  V.length a == V.length bv and V.all (\(p : (Float, Float)) -> case p of { (x, y) -> F.abs (x - y) < 0.000001 }) (V.zip a bv)
+
+-- The first `n` of `v`.
+@terminating
+firstOf : Int -> Vector Float -> Vector Float
+firstOf n v = if False then firstOf n v else V.take v n
+
+@test
+sigmasMatchDiffusers : () -> () ! {Test, Abort}
+sigmasMatchDiffusers () =
+  -- Values from diffusers' FlowMatchEulerDiscreteScheduler with Qwen-Image's
+  -- scheduler config.
+  let s = settingsOf (J.parse qwenConfig) in
+  let u = assertTrue (near (sigmas s 4 256) (lf #[1.0, 0.744611, 0.426673, 0.02, 0.0])) "4 steps at 256 tokens" in
+  let thirty = sigmas s 30 4096 in
+  assertTrue
+    (near (firstOf 5 thirty) (lf #[1.0, 0.982251, 0.963889, 0.944883, 0.925198]) and V.length thirty == 31)
+    "30 steps at 4096 tokens"
+
+@test
+packingRoundTrips : () -> () ! {Test, Process}
+packingRoundTrips () =
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let x = T.randn (li #[2, 16, 6, 4]) in
+        let tokens = pack x in
+        (T.shape tokens, T.allclose 0.000001 (unpack 6 4 tokens) x))))
+  in assertEq got (Ok (li #[2, 6, 64], True)) "pack is (B, patches, 64) and unpack undoes it"
+
+@test
+packingPutsChannelsFirstInEachPatch : () -> () ! {Test, Process}
+packingPutsChannelsFirstInEachPatch () =
+  -- Token 0 holds the top-left 2x2 patch: channel 0's four pixels, then
+  -- channel 1's, as diffusers lays them out.
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let x = T.cast T.Float32 (T.reshape (li #[1, 16, 2, 2]) (T.arange 0 64)) in
+        T.toFloats (T.narrow 2 0 8 (pack x)))))
+  in assertEq got (Ok (lf #[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])) "channel-major within a patch"
+
+@test
+guidanceKeepsTheConditionalNorm : () -> () ! {Test, Process}
+guidanceKeepsTheConditionalNorm () =
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let cond = T.randn (li #[1, 3, 8]) in
+        let uncond = T.randn (li #[1, 3, 8]) in
+        let g = guide 4.0 cond uncond in
+        T.allclose 0.0001 (T.sumDim 2 (T.mul g g)) (T.sumDim 2 (T.mul cond cond)))))
+  in assertEq got (Ok True) "each token keeps the conditional prediction's length"

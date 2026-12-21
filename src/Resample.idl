@@ -1,0 +1,170 @@
+-- Resample: resizing 8-bit images exactly as Pillow's `Image.resize` does,
+-- in torch.
+--
+-- Qwen-Image-Edit's pipeline resizes its source image twice with Pillow:
+-- diffusers' `VaeImageProcessor` to the working size with the Lanczos filter,
+-- and the Qwen2-VL image processor (transformers' PIL backend) to a multiple
+-- of 28 with the bicubic one. Matching the pipeline means matching Pillow's
+-- resampler (libImaging/Resample.c), which is:
+--
+-- - **separable**: a horizontal pass, then a vertical one, each skipped when
+--   that side keeps its size; since Pillow 11 the vertical pass goes first
+--   when the height shrinks by more than twice what the width does (and the
+--   order changes the answer, through the rounding between the passes);
+-- - **antialiased**: when shrinking by `scale` = in / out > 1 the filter is
+--   stretched by `scale` (its support too); when enlarging it is not;
+-- - **fixed point**: each output pixel's taps are the filter at the input
+--   pixels' centres around `(out + 0.5) * scale`, normalized to sum to one,
+--   then rounded to integers of 2^-22; a pass adds 2^21, shifts right by 22
+--   and clamps to 0..255, so the image is 8-bit again between the passes.
+--
+-- Here each pass is a product with a dense (out, in) matrix of those integer
+-- taps, in float64, where the sums are exact integers, so the results are
+-- Pillow's to the bit (checked in `tests/fixtures/resample`).
+
+use Std.String as S
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Num.Float as F
+use Std.Num.Int (max, min)
+use Std.Exn (throw)
+use Torch as T
+use Torch (Tensor, Dtype)
+
+@pub
+data Filter = Bicubic | Lanczos
+
+-- Pillow's filters and their supports (in input pixels at scale 1).
+support : Filter -> Float
+support Filter.Bicubic = 2.0
+support Filter.Lanczos = 3.0
+
+piValue : Float
+piValue = 3.141592653589793
+
+sinc : Float -> Float
+sinc x = if x == 0.0 then 1.0 else F.sin (x * piValue) / (x * piValue)
+
+weight : Filter -> Float -> Float
+weight Filter.Bicubic x =
+  -- Keys' cubic with a = -0.5.
+  let a = 0.0 - 0.5 in
+  let d = F.abs x in
+  if d < 1.0 then ((a + 2.0) * d - (a + 3.0)) * d * d + 1.0
+  else if d < 2.0 then (((d - 5.0) * d + 8.0) * d - 4.0) * a
+  else 0.0
+weight Filter.Lanczos x = if x >= 0.0 - 3.0 and x < 3.0 then sinc x * sinc (x / 3.0) else 0.0
+
+-- C's `(int) x`: toward zero.
+towardZero : Float -> Int
+towardZero x = if x < 0.0 then 0 - floor (0.0 - x) else floor x
+
+precision : Float
+precision = 4194304.0
+
+-- One weight in fixed point, normalized by `total`.
+fixedTap : Float -> Float -> Float
+fixedTap total w =
+  let k = if total != 0.0 then w / total else w in
+  toFloat (if k < 0.0 then towardZero (0.0 - 0.5 + k * precision) else towardZero (0.5 + k * precision))
+
+-- Output pixel `o`'s row of the matrix.
+tapRow : Filter -> Int -> Float -> Float -> Float -> Int -> Vector Float
+tapRow filter inSize scale reach inverse o =
+  let centre = (toFloat o + 0.5) * scale in
+  let first = max 0 (towardZero (centre - reach + 0.5)) in
+  let last = min inSize (towardZero (centre + reach + 0.5)) in
+  let ws = V.map (\(x : Int) -> weight filter ((toFloat x - centre + 0.5) * inverse)) (V.range first last) in
+  let total = V.foldl (\(a : Float) (b : Float) -> a + b) 0.0 ws in
+  let fixed = V.map (\(w : Float) -> fixedTap total w) ws in
+  V.append (V.append (V.replicate first 0.0) fixed) (V.replicate (inSize - last) 0.0)
+
+-- The (out, in) matrix of one pass's integer taps, row-major.
+@pub
+taps : Filter -> Int -> Int -> List Float
+taps filter inSize outSize =
+  let scale = toFloat inSize / toFloat outSize in
+  let filterScale = if scale < 1.0 then 1.0 else scale in
+  let reach = support filter * filterScale in
+  let inverse = 1.0 / filterScale in
+  V.toList (V.concatMap (\(o : Int) -> tapRow filter inSize scale reach inverse o) (V.range 0 outSize))
+
+-- Back to 8 bits: (sum + 2^21) >> 22, clamped to 0..255. Casting truncates
+-- toward zero, which is the floor for the non-negative sums and lands
+-- negative ones on 0 or below, which the clamp takes to 0.
+toBytes : Tensor -> Tensor ! T.Torch
+toBytes sums =
+  T.clamp 0.0 255.0 (T.cast T.Float64 (T.cast T.Int64 (T.mulScalar (1.0 / precision) (T.addScalar 2097152.0 sums))))
+
+-- One pass's matrix, (outSize, inSize), on `like`'s device, in float64.
+matrix : Filter -> Tensor -> Int -> Int -> Tensor ! T.Torch
+matrix filter like inSize outSize = T.to (T.device like) (T.cast T.Float64 (T.fromFloats (outSize :: inSize :: Nil) (taps filter inSize outSize)))
+
+across : Filter -> Int -> Tensor -> Tensor ! T.Torch
+across filter width y =
+  let w = T.size y 2 in
+  if width == w then y else toBytes (T.matmul y (T.transpose 0 1 (matrix filter y w width)))
+
+down : Filter -> Int -> Tensor -> Tensor ! T.Torch
+down filter height y =
+  let h = T.size y 1 in
+  if height == h then y else toBytes (T.matmul (matrix filter y h height) y)
+
+-- `image` (C, H, W), 8-bit values in any dtype, resized to `height` x `width`
+-- by `filter` as Pillow does; the answer is float32 with values 0..255.
+@pub
+@terminating
+resize : Filter -> Int -> Int -> Tensor -> Tensor ! T.Torch
+resize filter height width image =
+  if False then resize filter height width image else
+  let h = T.size image 1 in
+  let w = T.size image 2 in
+  if height <= 0 or width <= 0 then throw ("resample: cannot resize to " ++ S.fromInt height ++ " x " ++ S.fromInt width)
+  else
+    T.scope (\(u : ()) ->
+      let x = T.cast T.Float64 image in
+      let verticalFirst = h - height > 0 and h - height > 2 * (w - width) in
+      let out = if verticalFirst then across filter width (down filter height x) else down filter height (across filter width x) in
+      T.keep (T.cast T.Float32 out))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+use Torch (Weights)
+use Sys as Sys
+
+fixtures : String
+fixtures = "tests/fixtures/resample"
+
+-- The largest difference between Pillow's `name` and this module's resize of
+-- the source.
+check : Weights -> Tensor -> String -> Filter -> Int -> Int -> (String, Float) ! T.Torch
+check w source name filter height width =
+  let want = T.cast T.Float32 (T.permute (2 :: 0 :: 1 :: Nil) (T.weight w name)) in
+  let got = resize filter height width source in
+  (name, T.item (T.amax (T.abs (T.sub got want))))
+
+-- Pillow's own resizes of a 37 x 53 image, up and down, both filters, and
+-- with the vertical pass first.
+@test
+matchesPillowToTheBit : () -> () ! {Test, Process, Abort}
+matchesPillowToTheBit () =
+  let start = Sys.fromStart () in
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(x : ()) ->
+        let w = T.openWeights (fixtures ++ "/cases.safetensors") in
+        let source = T.permute (2 :: 0 :: 1 :: Nil) (T.weight w "source") in
+        let a1 = check w source "bicubic_up" Filter.Bicubic 60 71 in
+        let a2 = check w source "bicubic_down" Filter.Bicubic 20 29 in
+        let a3 = check w source "lanczos_up" Filter.Lanczos 60 71 in
+        let a4 = check w source "lanczos_down" Filter.Lanczos 20 29 in
+        let a5 = check w source "lanczos_mixed" Filter.Lanczos 64 32 in
+        let a6 = check w source "bicubic_tall" Filter.Bicubic 20 50 in
+        let a7 = check w source "lanczos_tall" Filter.Lanczos 20 50 in
+        let c = T.closeWeights w in
+        a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 :: Nil)))
+  in
+  let want = ("bicubic_up", 0.0) :: ("bicubic_down", 0.0) :: ("lanczos_up", 0.0) :: ("lanczos_down", 0.0)
+        :: ("lanczos_mixed", 0.0) :: ("bicubic_tall", 0.0) :: ("lanczos_tall", 0.0) :: Nil
+  in
+  assertEq got (Ok want) "every pixel equal to Pillow's"
