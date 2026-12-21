@@ -43,6 +43,7 @@ use Std.Tuple (fst)
 use Std.Bool (not)
 use Fields as J
 use Unicode as U
+use Sys as Sys
 
 -- --- loading -----------------------------------------------------------------
 
@@ -314,8 +315,9 @@ piecesFollowTheRegex () =
 -- Expected ids are Qwen2TokenizerFast's on the real vocabulary, written by
 -- `tools/parity/qwen_text.py`. Skipped where the real tokenizer files are not.
 @test
-encodesAsQwen2TokenizerFast : () -> () ! {Test, Fs, Abort}
+encodesAsQwen2TokenizerFast : () -> () ! {Test, Fs, Abort, Process}
 encodesAsQwen2TokenizerFast () =
+  let start = Sys.fromStart () in
   if not (exists "${refs}/vocab.json") then ()
   else
     let tok = load refs in

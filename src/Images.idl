@@ -1,0 +1,63 @@
+-- Images: writing generated images as PNG files, and reading one.
+--
+-- A grid of images is laid out in torch, read back as bytes, written as raw
+-- RGB, and handed to ImageMagick's `convert` for the PNG encoding. Reading
+-- photos for the dataset is `Collect`'s, also through ImageMagick; `loadRgb`
+-- reads one image with the binding's `readImage`.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.String as S
+use Std.Exn (throw)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Nn as Nn
+use Sys as Sys
+use Sys (quote)
+
+-- Images (rows * cols, 3, s, s) in [-1, 1] as one (rows * s, cols * s, 3)
+-- picture of bytes, row-major: what a raw RGB file holds.
+@pub
+@terminating
+gridBytes : Int -> Int -> Tensor -> Array UInt8 ! T.Torch
+gridBytes rows cols images =
+  if False then gridBytes rows cols images else
+  T.scope (\(u : ()) ->
+    let s = T.size images 2 in
+    let unit = Nn.clamp01 (T.mulScalar 0.5 (T.addScalar 1.0 (T.to T.Cpu images))) in
+    let rounded = T.addScalar 0.5 (T.mulScalar 255.0 unit) in
+    let laid = T.permute (0 :: 3 :: 1 :: 4 :: 2 :: Nil) (T.reshape (rows :: cols :: 3 :: s :: s :: Nil) rounded) in
+    -- Truncated toward zero, as the cast to integers was.
+    T.toBytes (T.cast T.UInt8 (T.cast T.Int64 (T.reshape (rows * s * cols * s * 3 :: Nil) laid))))
+
+-- Write images (n, 3, s, s) in [-1, 1] to `path` as a PNG grid `cols` wide.
+-- `n` must be a multiple of `cols`.
+@pub
+@terminating
+savePng : String -> Int -> Tensor -> String ! {T.Torch, Fs, Time, Abort}
+savePng path cols images =
+  if False then savePng path cols images else
+  let n = T.size images 0 in
+  let s = T.size images 2 in
+  let rows = n / cols in
+  if rows * cols != n then throw ("savePng: " ++ S.fromInt n ++ " images do not fill rows of " ++ S.fromInt cols)
+  else
+    let raw = path ++ ".rgb" in
+    let u = case Sys.writeBytes raw (gridBytes rows cols images) of
+          Ok _ -> ()
+          Err why -> throw why
+    in
+    let size = S.fromInt (cols * s) ++ "x" ++ S.fromInt (rows * s) in
+    case Sys.run "sh" ("-c" :: ("convert -size " ++ size ++ " -depth 8 rgb:" ++ quote raw ++ " " ++ quote path ++ " && rm -f " ++ quote raw) :: Nil) of
+      Ok (0, _, _) -> path
+      Ok (code, _, err) -> throw ("convert exited " ++ S.fromInt code ++ ": " ++ S.trim err)
+      Err why -> throw why
+
+-- The image at `path` (PNG, JPEG and the other formats the binding's
+-- `readImage` decodes; alpha dropped, as Pillow's `convert("RGB")` does) as
+-- (3, height, width) float32 values 0..255 on the CPU.
+@pub
+loadRgb : String -> Tensor ! T.Torch
+loadRgb path = T.scope (\(u : ()) -> T.keep (T.cast T.Float32 (T.readImage path)))

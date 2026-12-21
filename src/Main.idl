@@ -16,6 +16,7 @@ use Std.Time as Time
 use Bpe as Bpe
 use Collect as Collect
 use Server as Server
+use Sys as Sys
 
 usage : String
 usage = "usage: idyll run . -- collect <config.json> | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text>"
@@ -52,5 +53,6 @@ command args =
 
 main : () -> () ! Eff
 main () =
+  let u = Sys.fromStart () in
   handle command (V.fromList (args ())) with
     abort why k -> let u = putStrLn ("failed: " ++ why) in exit 1

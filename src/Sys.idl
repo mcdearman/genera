@@ -18,6 +18,7 @@ use Std.Ffi as Ffi
 use Std.Ffi (Arg, Ptr)
 use Std.Bytes (bytesLength)
 use Std.Collections.List as L
+use Std.St as St
 use Std.String as S
 
 -- --- C's library ---------------------------------------------------------------
@@ -118,7 +119,7 @@ writeBytes path bytes =
   if False then writeBytes path bytes else
   let n = bytesLength bytes in
   Ffi.withBuffer (n + 8) (\(p : Ptr) ->
-    case Ffi.writeInts p 1 (L.map (\(b : UInt8) -> toInt b) (arrayToList bytes)) of
+    case ffiWriteInts (Ffi.address p) 1 (intsOf bytes) of
       Err why -> Err why
       Ok _ ->
         let f = callPtr "fopen" (Arg.String path :: Arg.String "wb" :: Nil) in
@@ -127,6 +128,17 @@ writeBytes path bytes =
           let wrote = callInt "fwrite" (Arg.Ptr p :: Arg.Int 1 :: Arg.Int n :: Arg.Ptr f :: Nil) in
           let closed = callInt "fclose" (Arg.Ptr f :: Nil) in
           if wrote != n or closed != 0 then Err "cannot write ${path}: ${S.fromInt wrote} of ${S.fromInt n} bytes" else Ok ())
+
+-- Bytes as integers, and back: through an array changed in place, so in
+-- time linear in their number (building one from a list is quadratic in
+-- idyll 0.1.0-alpha, edge of 2026-12-20), as IdyllTorch does.
+@pub
+intsOf : Array UInt8 -> Array Int
+intsOf bytes = St.freeze (St.forRange 0 (arrayLen bytes) (\i m -> St.set m i (toInt (arrayGetOr (toUInt8 0) bytes i))) (St.newArray (arrayLen bytes) 0))
+
+@pub
+bytesOfInts : Array Int -> Array UInt8
+bytesOfInts xs = St.freeze (St.forRange 0 (arrayLen xs) (\i m -> St.set m i (toUInt8 (arrayGetOr 0 xs i))) (St.newArray (arrayLen xs) (toUInt8 0)))
 
 -- The size of an open file, leaving it at its end.
 sizeOf : Ptr -> Int ! {Process, Abort}
@@ -169,8 +181,8 @@ readInto path f n p =
   if False then readInto path f n p else
   let read = callInt "fread" (Arg.Ptr p :: Arg.Int 1 :: Arg.Int n :: Arg.Ptr f :: Nil) in
   if read != n then Err "cannot read ${path}: ${S.fromInt read} of ${S.fromInt n} bytes"
-  else case Ffi.readUnsigned p 1 n of
-    Ok xs -> Ok (arrayFromList (L.map toUInt8 xs))
+  else case ffiReadInts (Ffi.address p) 1 False n of
+    Ok xs -> Ok (bytesOfInts xs)
     Err why -> Err why
 
 -- --- the process -------------------------------------------------------------------
@@ -183,6 +195,16 @@ currentDir u = if False then currentDir u else Ffi.withBuffer 4096 (\(p : Ptr) -
   let at = callPtr "getcwd" (Arg.Ptr p :: Arg.Int 4096 :: Nil) in
   if Ffi.isNull at then abort "sys: getcwd failed"
   else callString p)
+
+-- Go back to the directory the program was started from, which `PWD` still
+-- names: `idyll run` and `idyll test` start a program in a directory of their
+-- own, where Meadow's ran it where it was started, and Genera's paths
+-- (configs, data, runs) are named from there.
+@pub
+fromStart : () -> () ! {Process, Abort}
+fromStart u = case getEnv "PWD" of
+  Just dir -> let r = callInt "chdir" (Arg.String dir :: Nil) in ()
+  Nothing -> ()
 
 -- The NUL-terminated text at `p`, through `strlen`.
 callString : Ptr -> String ! {Process, Abort}
@@ -202,6 +224,7 @@ commandsAnswerTheirOutputAndStatus () =
 @test
 bytesGoAndComeBack : () -> () ! {Test, Process, Fs, Abort}
 bytesGoAndComeBack () =
+  let start = fromStart () in
   let u = createDirAll "target/test-sys" in
   let path = "target/test-sys/bytes.bin" in
   let bytes = arrayFromList (L.map toUInt8 (0 :: 1 :: 127 :: 128 :: 255 :: 10 :: Nil)) in

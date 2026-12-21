@@ -1,0 +1,119 @@
+-- Hub: the weights of a pretrained model, as Hugging Face repositories lay
+-- them out.
+--
+-- A component directory (a diffusers `transformer/`, `vae/` or
+-- `text_encoder/`) holds either one `.safetensors` file or several shards with
+-- an index, `*.safetensors.index.json`, mapping each tensor's name to its
+-- shard. `open` takes the directory and answers a source that finds any tensor
+-- by name, whichever shard it is in; `get` reads one onto a device in a given
+-- dtype. Shards are opened once and kept open until `close`.
+
+use Std.Json as Json
+use Std.String as S
+use Std.Exn (Exn, throw)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Sort as Sort
+use Std.Tuple (fst, snd)
+use Torch as T
+use Torch (Tensor, Device, Dtype, Weights)
+use Fields as J
+
+-- Weights by name: which file each is in, and the files, open.
+@pub
+record Source = { dir : String, shardOf : HashMap String String, files : List (String, Weights) }
+
+-- The `.safetensors` files in `dir` whose names end with `suffix`, sorted.
+filesIn : String -> String -> List String ! {Fs, Exn String}
+filesIn dir suffix = case readDir dir of
+  Ok names -> Sort.sortBy S.compare (L.filter (\(n : String) -> S.endsWith suffix n) names)
+  Err why -> throw ("hub: cannot list " ++ dir ++ ": " ++ why)
+
+-- Each name in `names` mapped to `file`.
+allIn : String -> HashMap String String -> List String -> HashMap String String
+allIn file m Nil = m
+allIn file m (n :: rest) = allIn file (H.insert n file m) rest
+
+-- The one file of `dir`, and what is in it.
+single : String -> List String -> HashMap String String ! {T.Torch, Fs}
+single dir files = case files of
+  (one :: Nil) ->
+    let w = T.openWeights (dir ++ "/" ++ one) in
+    let names = T.weightNames w in
+    let u = T.closeWeights w in
+    allIn one H.empty names
+  Nil -> throw ("hub: no .safetensors in " ++ dir)
+  _ -> throw ("hub: " ++ S.fromInt (L.length files) ++ " .safetensors files in " ++ dir ++ " and no index")
+
+-- What an index's `weight_map` says.
+mapped : HashMap String String -> List (String, Json.Json) -> HashMap String String ! Exn String
+mapped m Nil = m
+mapped m ((n, f) :: rest) = case Json.asString f of
+  Just file -> mapped (H.insert n file m) rest
+  Nothing -> throw ("hub: " ++ n ++ " has no file in the index")
+
+-- The JSON file at `path`.
+jsonAt : String -> Json.Json ! {Fs, Exn String}
+jsonAt path = case readToString path of
+  Err why -> throw ("hub: cannot read " ++ path ++ ": " ++ why)
+  Ok text -> (case Json.parse text of { Ok json -> json; Err why -> throw ("hub: " ++ path ++ ": " ++ why) })
+
+indexed : String -> String -> HashMap String String ! {Fs, Exn String}
+indexed dir index =
+  let json = jsonAt (dir ++ "/" ++ index) in
+  case Json.get "weight_map" json of
+    Nothing -> throw ("hub: " ++ dir ++ ": no weight_map")
+    Just m -> (case Json.asObject m of { Just entries -> mapped H.empty (V.toList entries); Nothing -> throw ("hub: " ++ dir ++ ": weight_map is not an object") })
+
+opened : String -> List String -> List (String, Weights) ! T.Torch
+opened dir Nil = Nil
+opened dir (f :: rest) = (f, T.openWeights (dir ++ "/" ++ f)) :: opened dir rest
+
+-- The weights in the component directory `dir`.
+@pub
+@terminating
+open : String -> Source ! {T.Torch, Fs}
+open dir =
+  if False then open dir else
+  let indexes = filesIn dir ".safetensors.index.json" in
+  let shardOf = case indexes of
+        (index :: _) -> indexed dir index
+        Nil -> single dir (filesIn dir ".safetensors")
+  in
+  let shards = Sort.sortBy S.compare (V.toList (H.keys (L.foldl (\(m : HashMap String ()) (f : String) -> H.insert f () m) H.empty (V.toList (H.values shardOf))))) in
+  Source { dir = dir, shardOf = shardOf, files = opened dir shards }
+
+@pub
+names : Source -> List String
+names source = Sort.sortBy S.compare (V.toList (H.keys source.shardOf))
+
+@pub
+has : Source -> String -> Bool
+has source name = H.member name source.shardOf
+
+-- The tensor `name`, in `dtype`, on `device`.
+@pub
+@terminating
+get : Source -> Dtype -> Device -> String -> Tensor ! T.Torch
+get source dtype device name =
+  if False then get source dtype device name else
+  case H.lookup name source.shardOf of
+    Nothing -> throw ("hub: " ++ source.dir ++ " has no tensor " ++ name)
+    Just file -> case L.find (\(fw : (String, Weights)) -> fst fw == file) source.files of
+      Just (_, w) -> T.to device (T.cast dtype (T.storedWeight w name))
+      Nothing -> throw ("hub: shard " ++ file ++ " is not open")
+
+closeAll : List (String, Weights) -> () ! T.Torch
+closeAll Nil = ()
+closeAll ((_, w) :: rest) = let u = T.closeWeights w in closeAll rest
+
+@pub
+close : Source -> () ! T.Torch
+close source = closeAll source.files
+
+-- The component's `config.json`.
+@pub
+config : String -> Json.Json ! {Fs, Abort}
+config dir = J.load (dir ++ "/config.json")

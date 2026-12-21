@@ -192,6 +192,7 @@ use Std.Test (assertEq)
 @test
 partsAreJoinedUnderTheirHeader : () -> () ! {Test, Process, Fs, Time, Abort}
 partsAreJoinedUnderTheirHeader () =
+  let start = Sys.fromStart () in
   let dir = "target/test-safetensors" in
   let u = createDirAll dir in
   let path = "${dir}/parts.safetensors" in
@@ -208,6 +209,7 @@ partsAreJoinedUnderTheirHeader () =
 @test
 metadataIsReplaced : () -> () ! {Test, Process, Fs, Time, Abort}
 metadataIsReplaced () =
+  let start = Sys.fromStart () in
   let dir = "target/test-safetensors" in
   let u = createDirAll dir in
   let w = ok (Sys.writeBytes "${dir}/one.part" (bytesOf (9 :: 8 :: 7 :: 6 :: Nil))) in

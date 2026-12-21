@@ -1,16 +1,23 @@
 # Porting Genera from Meadow to Idyll
 
-Meadow is being archived. Genera moves to [Idyll](https://github.com/meadow-lang/idyll)
+Meadow is being archived. Genera moves to [Idyll](https://github.com/idyll-org/Idyll)
 with the same commands, files and results. Idyll compiles to Cut and runs on
 Meadow's runtimes (Glade, Silo), so the runtime underneath stays the same.
 What changes is the language, the standard library and the Torch binding.
 MeadowTorch becomes IdyllTorch (`mcdearman/IdyllTorch`), which a separate
-session is porting. The
-meadow-lang repositories keep their names, and the organization will later be
-renamed idyll-lang.
+session ported.
 
 The Rust app under `app/` stays in Rust. It only talks to `genera serve` over
 HTTP.
+
+## The toolchain
+
+`idyll` is built from source with Idyll's install script
+(`scripts/install.sh` in a checkout of `idyll-org/Idyll`, or piped from
+curl), which builds the Rust driver. Programs run on Meadow's runtimes, so
+`meadow` is needed too. IdyllTorch is tested with that build. The `edge`
+and `nightly` releases from before 2026-12-21 ship the older compiler
+written in Meadow (front/), which never finishes compiling IdyllTorch.
 
 ## How the port is laid out
 

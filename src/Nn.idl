@@ -1,0 +1,204 @@
+-- Nn: the pieces a diffusion transformer is built from that the Torch binding
+-- does not have as one call, composed from the calls it does have.
+--
+-- `silu`, `rmsNorm`, `clipGradNorm` and the in-place EMA update are one
+-- binding call each, kept here under the names the models use.
+
+use Std.Collections.List as L
+use Std.Num.Float as F
+use Std.Exn (throw)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+
+-- --- shape -------------------------------------------------------------------
+
+-- The dimensions of `t` reordered so that dimension `i` of the answer is
+-- dimension `order[i]` of `t`, as PyTorch's `permute` does.
+@pub
+permute : List Int -> Tensor -> Tensor ! T.Torch
+permute order t = T.permute order t
+
+-- Images (batch, channels, height, width) as patch tokens
+-- (batch, (height / p) * (width / p), p * p * channels), each patch's pixels
+-- row by row with their channels innermost.
+@pub
+patchify : Int -> Tensor -> Tensor ! T.Torch
+patchify p x =
+  let b = T.size x 0 in
+  let c = T.size x 1 in
+  let gh = T.size x 2 / p in
+  let gw = T.size x 3 / p in
+  let grid = T.reshape (b :: c :: gh :: p :: gw :: p :: Nil) x in
+  let moved = T.permute (0 :: 2 :: 4 :: 3 :: 5 :: 1 :: Nil) grid in
+  T.reshape (b :: gh * gw :: p * p * c :: Nil) moved
+
+-- The inverse of `patchify`, for square images of `size` pixels a side.
+@pub
+unpatchify : Int -> Int -> Int -> Tensor -> Tensor ! T.Torch
+unpatchify p c size tokens =
+  let b = T.size tokens 0 in
+  let g = size / p in
+  let grid = T.reshape (b :: g :: g :: p :: p :: c :: Nil) tokens in
+  let moved = T.permute (0 :: 5 :: 1 :: 3 :: 2 :: 4 :: Nil) grid in
+  T.reshape (b :: c :: size :: size :: Nil) moved
+
+-- Halve the height and width of images (batch, channels, h, w) by averaging
+-- each 2 x 2 block.
+@pub
+downsample2 : Tensor -> Tensor ! T.Torch
+downsample2 x =
+  let b = T.size x 0 in
+  let c = T.size x 1 in
+  let h = T.size x 2 in
+  let w = T.size x 3 in
+  T.meanDim 3 (T.meanDim 5 (T.reshape (b :: c :: h / 2 :: 2 :: w / 2 :: 2 :: Nil) x))
+
+-- Shrink square images by averaging, from `from` to `to` pixels a side; `to`
+-- must divide `from` by a power of two.
+@pub
+@terminating
+shrink : Int -> Int -> Tensor -> Tensor ! T.Torch
+shrink from to x =
+  if from == to then x
+  else if from < to or from % 2 != 0 then throw "cannot shrink ${S.fromInt from}px images to ${S.fromInt to}px"
+  else shrink (from / 2) to (downsample2 x)
+
+-- --- activations and norms ---------------------------------------------------
+
+@pub
+silu : Tensor -> Tensor ! T.Torch
+silu x = T.silu x
+
+-- Each vector along the last dimension divided by its root mean square, then
+-- scaled by `weight`. The weight is cast to `x`'s dtype (a no-op but under
+-- autocast), which libtorch's fused kernel needs; it sums in float32 either
+-- way.
+@pub
+rmsNorm : Tensor -> Tensor -> Tensor ! T.Torch
+rmsNorm weight x = T.rmsNorm (T.cast (T.dtype x) weight) 0.000001 x
+
+-- Values clamped to [0, 1].
+@pub
+clamp01 : Tensor -> Tensor ! T.Torch
+clamp01 x = T.sub (T.relu x) (T.relu (T.addScalar (0.0 - 1.0) x))
+
+-- `x` scaled by `1 + scale` and shifted by `shift`, where both are
+-- (batch, dim) and `x` is (batch, tokens, dim): adaLN's modulation.
+@pub
+modulate : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+modulate shift scale x = T.add (T.mul x (T.addScalar 1.0 (T.unsqueeze 1 scale))) (T.unsqueeze 1 shift)
+
+-- The `i`th of `n` equal chunks of the last dimension of a (batch, n * dim)
+-- tensor.
+@pub
+chunk : Int -> Int -> Tensor -> Tensor ! T.Torch
+chunk n i t =
+  let size = T.size t 1 / n in
+  T.narrow 1 (i * size) size t
+
+-- --- randomness on a device --------------------------------------------------
+
+@pub
+randnOn : Device -> List Int -> Tensor ! T.Torch
+randnOn device shape = T.to device (T.randn shape)
+
+@pub
+randOn : Device -> List Int -> Tensor ! T.Torch
+randOn device shape = T.to device (T.rand shape)
+
+-- `count` integers drawn uniformly from 0 .. bound - 1, as an `Int64` tensor.
+@pub
+randIntsOn : Device -> Int -> Int -> Tensor ! T.Torch
+randIntsOn device count bound = T.to device (T.cast T.Int64 (T.mulScalar (toFloat bound) (T.rand (count :: Nil))))
+
+-- A float tensor of `count` values, each 1 with probability `p` and else 0.
+@pub
+bernoulliOn : Device -> Int -> Float -> Tensor ! T.Torch
+bernoulliOn device count p =
+  -- floor(p + 1 - u) is 1 exactly when u <= p, for u in [0, 1).
+  T.cast T.Float32 (T.cast T.Int64 (T.addScalar (p + 1.0) (T.neg (randOn device (count :: Nil)))))
+
+-- --- parameters --------------------------------------------------------------
+
+-- A parameter of `shape` on `device`, drawn from a normal of deviation `std`,
+-- outliving the scope it is made in.
+@pub
+normalParam : Device -> Float -> List Int -> Tensor ! T.Torch
+normalParam device std shape = T.scope (\(u : ()) -> T.keep (T.requireGrad (T.to device (T.mulScalar std (T.randn shape)))))
+
+-- A linear layer's weight (out, in), Xavier-normal.
+@pub
+linearParam : Device -> Int -> Int -> Tensor ! T.Torch
+linearParam device out inputs = normalParam device (F.sqrt (2.0 / toFloat (out + inputs))) (out :: inputs :: Nil)
+
+@pub
+zerosParam : Device -> List Int -> Tensor ! T.Torch
+zerosParam device shape = T.scope (\(u : ()) -> T.keep (T.requireGrad (T.to device (T.zeros shape))))
+
+@pub
+onesParam : Device -> List Int -> Tensor ! T.Torch
+onesParam device shape = T.scope (\(u : ()) -> T.keep (T.requireGrad (T.to device (T.ones shape))))
+
+-- A constant that outlives the scope it is made in and records no gradient.
+@pub
+constant : Device -> Tensor -> Tensor ! T.Torch
+constant device t = T.scope (\(u : ()) -> T.keep (T.to device t))
+
+-- --- training ----------------------------------------------------------------
+
+-- Scale every gradient so that their joint L2 norm is at most `maxNorm`;
+-- answers the norm before scaling.
+@pub
+clipGradNorm : Float -> List Tensor -> Float ! T.Torch
+clipGradNorm maxNorm params = T.clipGradNorm maxNorm params
+
+-- `ema <- decay * ema + (1 - decay) * param`, for each pair, in place: one
+-- `lerp` each, `ema + (1 - decay) (param - ema)`.
+@pub
+emaUpdate : Float -> List (Tensor, Tensor) -> () ! T.Torch
+emaUpdate decay Nil = ()
+emaUpdate decay ((ema, param) :: rest) = let u = T.lerpInPlace (1.0 - decay) param ema in emaUpdate decay rest
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+use Std.String as S
+
+torch : {a : Type} -> ((u : ()) -> a ! T.Torch) -> Result String a ! Process
+torch body = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope body))
+
+li : List Int -> List Int
+li xs = xs
+
+lf : List Float -> List Float
+lf xs = xs
+
+@test
+permuteMatchesTransposes : () -> () ! {Test, Process}
+permuteMatchesTransposes () =
+  let got = torch (\(u : ()) ->
+        let x = T.reshape (li #[2, 3, 4]) (T.cast T.Float32 (T.arange 0 24)) in
+        let byTransposes = T.transpose 1 2 (T.transpose 0 1 (T.transpose 1 2 (T.transpose 0 1 x))) in
+        (T.shape (permute (li #[2, 0, 1]) x), T.toFloats (permute (li #[2, 0, 1]) x) == T.toFloats byTransposes))
+  in assertEq got (Ok (li #[4, 2, 3], True)) "dimension 2 first, then 0, then 1"
+
+@test
+patchesRoundTrip : () -> () ! {Test, Process}
+patchesRoundTrip () =
+  let got = torch (\(u : ()) ->
+        let x = T.randn (li #[2, 3, 8, 8]) in
+        let tokens = patchify 4 x in
+        (T.shape tokens, T.allclose 0.0 (unpatchify 4 3 8 tokens) x))
+  in assertEq got (Ok (li #[2, 4, 48], True)) "four patches of 48 values, and back"
+
+@test
+normsClampsAndShrinks : () -> () ! {Test, Process}
+normsClampsAndShrinks () =
+  let got = torch (\(u : ()) ->
+        let x = T.fromFloats (li #[1, 2]) (lf #[3.0, 4.0]) in
+        let normed = T.allclose 0.0001 (rmsNorm (T.ones (li #[2])) x) (T.fromFloats (li #[1, 2]) (lf #[0.8485281, 1.1313708])) in
+        let clamped = T.toFloats (clamp01 (T.fromFloats (li #[3]) (lf #[0.0 - 2.0, 0.5, 3.0]))) in
+        let shrunk = T.toFloats (shrink 4 1 (T.reshape (li #[1, 1, 4, 4]) (T.cast T.Float32 (T.arange 0 16)))) in
+        (normed, clamped, shrunk))
+  in assertEq got (Ok (True, lf #[0.0, 0.5, 1.0], lf #[7.5])) "rms of (3, 4), clamped values, a 4x4 mean"
