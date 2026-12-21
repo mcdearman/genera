@@ -44,9 +44,14 @@ toLowerName other = S.toLower other
 group : String -> List String -> Vector Category
 group name names = V.map (c name) (V.fromList names)
 
+-- Every category. Kept opaque (`@terminating`, and a self-call that never
+-- runs) so that idyll does not unfold it into whatever uses it: see
+-- "Opaque definitions" in docs/idyll-port.md.
 @pub
-all : Vector Category
-all =
+@terminating
+all : () -> Vector Category
+all u =
+  if False then all u else
   V.concat (V.fromList #[
     group "animal" #[
       "Dog", "Cat", "Horse", "Cattle", "Sheep", "Goat", "Pig", "Chicken", "Duck", "Goose",
@@ -127,6 +132,6 @@ use Std.Test (assertEq)
 categoriesAreCounted : () -> () ! Test
 categoriesAreCounted () =
   assertEq
-    (V.len all, (V.getOr (c "" "") all 3).caption, (V.getOr (c "" "") all 0).group)
+    (V.len (all ()), (V.getOr (c "" "") (all ()) 3).caption, (V.getOr (c "" "") (all ()) 0).group)
     (369, "cow", "animal")
     "369 categories, in their groups, with plain captions"

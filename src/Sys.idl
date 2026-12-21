@@ -10,6 +10,10 @@
 -- - a file's size (Meadow's `metadata`): `fseek` and `ftell`;
 -- - the current directory (Meadow's `Process.currentDir`): `getcwd(3)`.
 
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
 use Std.Ffi as Ffi
 use Std.Ffi (Arg, Ptr)
 use Std.Bytes (bytesLength)
@@ -18,23 +22,27 @@ use Std.String as S
 
 -- --- C's library ---------------------------------------------------------------
 
+@terminating
 libc : () -> Ffi.Library ! {Process, Abort}
-libc u = case Ffi.open "libc.so.6" of
+libc u = if False then libc u else case Ffi.open "libc.so.6" of
   Ok lib -> lib
   Err why -> abort "sys: cannot open libc: ${why}"
 
+@terminating
 fn : String -> Ffi.Function ! {Process, Abort}
-fn name = case Ffi.function (libc ()) name of
+fn name = if False then fn name else case Ffi.function (libc ()) name of
   Ok f -> f
   Err why -> abort "sys: no ${name} in libc: ${why}"
 
+@terminating
 callInt : String -> List Arg -> Int ! {Process, Abort}
-callInt name args = case Ffi.callInt (fn name) args of
+callInt name args = if False then callInt name args else case Ffi.callInt (fn name) args of
   Ok n -> n
   Err why -> abort "sys: ${name}: ${why}"
 
+@terminating
 callPtr : String -> List Arg -> Ptr ! {Process, Abort}
-callPtr name args = case Ffi.callPtr (fn name) args of
+callPtr name args = if False then callPtr name args else case Ffi.callPtr (fn name) args of
   Ok p -> p
   Err why -> abort "sys: ${name}: ${why}"
 
@@ -70,8 +78,10 @@ orEmpty r = case r of
 -- status, its standard output and its standard error; `Err` if it could not
 -- be started at all.
 @pub
+@terminating
 run : String -> List String -> Result String (Int, String, String) ! {Process, Fs, Time, Abort}
 run program arguments =
+  if False then run program arguments else
   let base = scratch () in
   let line = S.join " " (L.map quote (program :: arguments)) in
   let status = callInt "system" (Arg.String "${line} > ${quote "${base}.out"} 2> ${quote "${base}.err"} < /dev/null" :: Nil) in
@@ -85,8 +95,9 @@ run program arguments =
 -- Run a shell command, aborting with its error output if it fails; its
 -- standard output.
 @pub
+@terminating
 shell : String -> String ! {Process, Fs, Time, Abort}
-shell script = case run "sh" ("-c" :: script :: Nil) of
+shell script = if False then shell script else case run "sh" ("-c" :: script :: Nil) of
   Err why -> abort "sh: ${why}"
   Ok (code, out, err) ->
     if code == 0 then out
@@ -96,8 +107,10 @@ shell script = case run "sh" ("-c" :: script :: Nil) of
 
 -- Write `bytes` to the file at `path`, replacing it.
 @pub
+@terminating
 writeBytes : String -> Array UInt8 -> Result String () ! {Process, Abort}
 writeBytes path bytes =
+  if False then writeBytes path bytes else
   let n = bytesLength bytes in
   Ffi.withBuffer (n + 8) (\(p : Ptr) ->
     case Ffi.writeInts p 1 (L.map (\(b : UInt8) -> toInt b) (arrayToList bytes)) of
@@ -118,8 +131,10 @@ sizeOf f =
 
 -- The size of the file at `path`, in bytes, if there is one to open.
 @pub
+@terminating
 fileSize : String -> Result String Int ! {Process, Abort}
 fileSize path =
+  if False then fileSize path else
   let f = callPtr "fopen" (Arg.String path :: Arg.String "rb" :: Nil) in
   if Ffi.isNull f then Err "cannot open ${path}"
   else
@@ -129,8 +144,10 @@ fileSize path =
 
 -- The bytes of the file at `path`.
 @pub
+@terminating
 readBytes : String -> Result String (Array UInt8) ! {Process, Abort}
 readBytes path =
+  if False then readBytes path else
   let f = callPtr "fopen" (Arg.String path :: Arg.String "rb" :: Nil) in
   if Ffi.isNull f then Err "cannot open ${path}"
   else
@@ -141,8 +158,10 @@ readBytes path =
     got
 
 -- `n` bytes of the open file `f` (of `path`), through the buffer `p`.
+@terminating
 readInto : String -> Ptr -> Int -> Ptr -> Result String (Array UInt8) ! {Process, Abort}
 readInto path f n p =
+  if False then readInto path f n p else
   let read = callInt "fread" (Arg.Ptr p :: Arg.Int 1 :: Arg.Int n :: Arg.Ptr f :: Nil) in
   if read != n then Err "cannot read ${path}: ${S.fromInt read} of ${S.fromInt n} bytes"
   else case Ffi.readUnsigned p 1 n of
@@ -153,8 +172,9 @@ readInto path f n p =
 
 -- The directory the program runs in.
 @pub
+@terminating
 currentDir : () -> String ! {Process, Abort}
-currentDir u = Ffi.withBuffer 4096 (\(p : Ptr) ->
+currentDir u = if False then currentDir u else Ffi.withBuffer 4096 (\(p : Ptr) ->
   let at = callPtr "getcwd" (Arg.Ptr p :: Arg.Int 4096 :: Nil) in
   if Ffi.isNull at then abort "sys: getcwd failed"
   else callString p)

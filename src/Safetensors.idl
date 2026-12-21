@@ -13,6 +13,10 @@
 -- which has the binding's `saveWeights` write tensors and then adds the
 -- metadata with `withMetadata`, and `writeF32`, a tensor's values as a part.
 
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
 use Std.Json as Json
 use Std.String as S
 use Std.Ffi as Ffi
@@ -49,8 +53,10 @@ bytesOf xs = arrayFromList (L.map toUInt8 xs)
 
 -- The bytes of `xs` as `width`-byte little-endian integers, through a C
 -- buffer.
+@terminating
 intBytes : Int -> List Int -> Array UInt8 ! {Process, Abort}
 intBytes width xs =
+  if False then intBytes width xs else
   let n = L.length xs in
   ok (Ffi.withBuffer (width * n + 8) (\(p : Ptr) -> case Ffi.writeInts p width xs of
     Err why -> Err why
@@ -60,8 +66,9 @@ intBytes width xs =
 
 -- Write integers to `part` as 64-bit integers.
 @pub
+@terminating
 writeI64 : String -> List Int -> () ! {Process, Abort}
-writeI64 part xs = ok (Sys.writeBytes part (intBytes 8 xs))
+writeI64 part xs = if False then writeI64 part xs else ok (Sys.writeBytes part (intBytes 8 xs))
 
 @pub
 elementSize : String -> Int ! Abort
@@ -99,8 +106,10 @@ describe e end size =
 
 -- Write `entries` to `path`, with string `metadata`, then remove the parts.
 @pub
+@terminating
 write : String -> List (String, String) -> List Entry -> () ! {Process, Fs, Time, Abort}
 write path metadata entries =
+  if False then write path metadata entries else
   let sizes = L.map (\(e : Entry) -> elementSize e.dtype * L.foldl (\(n : Int) (d : Int) -> n * d) 1 e.shape) entries in
   let fields = L.zipWith (\(e : Entry) (es : (Int, Int)) -> describe e (fst es) (snd es)) entries (L.zip (ends sizes) sizes) in
   let text = Json.render (Json.jObject (V.fromList (("__metadata__", metadataJson metadata) :: fields))) in
@@ -115,8 +124,10 @@ write path metadata entries =
 -- bytes with `tail | head`, so that a 100 MB shard is never read whole to
 -- learn what is in it.
 @pub
+@terminating
 headerOf : String -> (Int, Json.Json) ! {Process, Fs, Time, Abort}
 headerOf path =
+  if False then headerOf path else
   let start = "${path}.head" in
   let u = shell "head -c 8 ${quote path} > ${quote start}" in
   let first = ok (Sys.readBytes start) in
@@ -132,8 +143,10 @@ headerOf path =
 -- had replaced), written to `path`, which it is renamed over; `source` is
 -- removed.
 @pub
+@terminating
 withMetadata : String -> List (String, String) -> String -> () ! {Process, Fs, Time, Abort}
 withMetadata source metadata path =
+  if False then withMetadata source metadata path else
   let header = headerOf source in
   let size = fst header in
   let all = case Json.asObject (snd header) of
@@ -155,8 +168,9 @@ withMetadata source metadata path =
 
 -- The string metadata of a safetensors file.
 @pub
+@terminating
 metadataOf : String -> List (String, String) ! {Process, Fs, Time, Abort}
-metadataOf path = case Json.get "__metadata__" (snd (headerOf path)) of
+metadataOf path = if False then metadataOf path else case Json.get "__metadata__" (snd (headerOf path)) of
   Nothing -> Nil
   Just meta -> case Json.asObject meta of
     Nothing -> Nil

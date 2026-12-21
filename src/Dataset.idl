@@ -1,0 +1,27 @@
+-- Dataset: the text of a dataset's `dataset.json`.
+
+use Std.Json as Json
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Tuple (snd)
+
+shardJson : (String, Int) -> Json.Json
+shardJson p = case p of
+  (name, n) -> Json.jObject (V.fromList (("file", Json.jString name) :: ("count", Json.jInt n) :: Nil))
+
+-- `dataset.json`: where the photos are from (`split`, `imageSize`), the
+-- classes, and each shard with how many photos it holds.
+@pub
+text : String -> Int -> Vector Json.Json -> List (String, Int) -> String
+text split imageSize classes shards =
+  let fields =
+        ("source", Json.jString "Open Images V7 (https://storage.googleapis.com/openimages/web/index.html)")
+          :: ("license", Json.jString "Images CC BY 2.0 by their Flickr authors; labels CC BY 4.0 by Google")
+          :: ("split", Json.jString split)
+          :: ("image_size", Json.jInt imageSize)
+          :: ("count", Json.jInt (L.sum (L.map snd shards)))
+          :: ("classes", Json.jArray classes)
+          :: ("shards", Json.jArray (V.fromList (L.map shardJson shards)))
+          :: Nil
+  in Json.renderIndented (Json.jObject (V.fromList fields))

@@ -1,0 +1,489 @@
+-- Collect: building the photo dataset from Open Images V7.
+--
+-- Open Images is about nine million photos from Flickr under CC BY 2.0, each
+-- verified by people against thousands of image-level labels, actions among
+-- them. The collector:
+--
+-- 1. reads Open Images' class list and finds each of `Categories.all` in it;
+-- 2. streams the image-level labels file (2.7 GB for the training split)
+--    through `awk`, which keeps up to `per_class` positively verified images
+--    per category, giving each image to the rarest of its categories so the
+--    classes stay balanced (`selection.csv`, with every wanted label an image
+--    has, for later multi-label or caption conditioning);
+-- 3. in shards of `shard_size`, downloads the photos from Open Images' public
+--    S3 bucket with `curl --parallel`, center-crops and resizes them to
+--    `image_size` pixels with ImageMagick, and writes each shard as a
+--    safetensors file of `images` (uint8, n x size x size x 3) and `labels`
+--    (int64, n), the image ids in its metadata for attribution;
+-- 4. keeps `dataset.json` up to date, so training can start on the shards
+--    written so far.
+--
+-- Every step skips what is already done, so a collection that stops can be
+-- started again with the same command. The heavy lifting (streaming 2.7 GB of
+-- CSV, decoding JPEGs, parallel HTTP) is done by `awk`, ImageMagick and curl,
+-- driven from here.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.Json as Json
+use Std.String as S
+use Std.Bool (not)
+use Std.Num.Nat as N
+use Std.Tuple (fst)
+use Std.Num.Int (max, min)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Sort as Sort
+use Std.Path as Path
+use Std.Fs (tryReadDir)
+use Std.Time as Time
+use Fields as J
+use Categories as Categories
+use Categories (Category)
+use Safetensors as St
+use Sys as Sys
+use Dataset as Dataset
+use Sys (quote, shell)
+
+@pub
+metadataUrl : String
+metadataUrl = "https://storage.googleapis.com/openimages/v7"
+
+imageUrl : String
+imageUrl = "https://open-images-dataset.s3.amazonaws.com"
+
+@pub
+boxableUrl : String
+boxableUrl = "https://storage.googleapis.com/openimages/2018_04/train/train-images-boxable-with-rotation.csv"
+
+@pub
+record Settings = {
+  out : String,
+  split : String,
+  imageSize : Int,
+  perClass : Int,
+  shardSize : Int,
+  parallel : Int,
+  converters : Int,
+  -- Only the first this many categories, for a small trial collection; 0 is all.
+  limitClasses : Int,
+  -- Build at most this many shards, then stop (0: no limit), for
+  -- `tools/collect.sh`, which runs the collector in fresh processes of a few
+  -- shards each.
+  shardsPerRun : Int,
+  labels : String
+}
+
+labelsUrl : String -> String ! Abort
+labelsUrl "train" = "${metadataUrl}/oidv7-train-annotations-human-imagelabels.csv"
+labelsUrl "validation" = "${metadataUrl}/oidv7-val-annotations-human-imagelabels.csv"
+labelsUrl "test" = "${metadataUrl}/oidv7-test-annotations-human-imagelabels.csv"
+labelsUrl split = abort "collect: unknown split ${split}"
+
+@terminating
+settingsOf : Json.Json -> Settings ! Abort
+settingsOf json =
+  if False then settingsOf json else
+  let split = J.textOr "train" "split" json in
+  Settings {
+    out = J.textOr "data/openimages" "out" json,
+    split = split,
+    imageSize = J.intOr 128 "image_size" json,
+    perClass = J.intOr 400 "per_class" json,
+    shardSize = J.intOr 1024 "shard_size" json,
+    parallel = J.intOr 32 "parallel" json,
+    converters = J.intOr 8 "converters" json,
+    limitClasses = J.intOr 0 "limit_classes" json,
+    shardsPerRun = J.intOr 0 "shards_per_run" json,
+    labels = labelsUrl split
+  }
+
+say : String -> () ! Console
+say line = putStrLn "collect: ${line}"
+
+-- --- the class list ----------------------------------------------------------
+
+-- One row of the class description CSV, added to the names so far.
+addClass : HashMap String String -> String -> HashMap String String
+addClass m line =
+  let row = S.trimEnd line in
+  case S.indexOf "," row of
+    Nothing -> m
+    Just at ->
+      let name = S.drop row (at + 1) in
+      let unquoted = if S.startsWith "\"" name and S.endsWith "\"" name then S.slice name 1 (S.byteLength name - 1) else name in
+      H.insert unquoted (S.take row at) m
+
+-- Open Images' display name -> label id, from its class description CSV.
+@pub
+classIds : String -> HashMap String String
+classIds csv = V.foldl addClass H.empty (V.drop (V.fromList (S.lines csv)) 1)
+
+-- A category Open Images knows: its number here, and its label id there.
+@pub
+record Class = { index : Int, name : String, caption : String, group : String, mid : String }
+
+knownAs : HashMap String String -> Category -> Vector (Category, String)
+knownAs ids c = case H.lookup (Category.name c) ids of
+  Just mid -> V.singleton (c, mid)
+  Nothing -> V.empty
+
+unknownTo : HashMap String String -> Category -> Bool
+unknownTo ids c = case H.lookup (Category.name c) ids of
+  Just _ -> False
+  Nothing -> True
+
+-- The classes so far, and the next, numbered after them. (A fold, rather
+-- than a zip with the indices: Idyll's checker, 0.1.0-alpha edge of
+-- 2026-12-20, runs out of memory on that zip over the categories.)
+number : Vector Class -> (Category, String) -> Vector Class
+number acc cm = case cm of
+  (c, mid) -> V.pushBack acc (Class { index = V.length acc, name = Category.name c, caption = Category.caption c, group = Category.group c, mid = mid })
+
+categoryName : Category -> String
+categoryName c = Category.name c
+
+-- The categories Open Images knows, numbered in order, with their label ids.
+@pub
+@terminating
+resolve : Settings -> HashMap String String -> Vector Class ! Console
+resolve settings ids =
+  if False then resolve settings ids else
+  let every = Categories.all () in
+  let wanted = if settings.limitClasses > 0 then V.take every settings.limitClasses else every in
+  let found = V.concatMap (knownAs ids) wanted in
+  let missing = V.filter (unknownTo ids) wanted in
+  let names = S.join ", " (V.toList (V.map categoryName missing)) in
+  let u = if V.isEmpty missing then () else say "not in Open Images, skipped: ${names}" in
+  V.foldl number V.empty found
+
+-- --- choosing images ---------------------------------------------------------
+
+-- Reads `mid,index` lines, then the ids of the images that can be downloaded
+-- (or `-` for all), then the labels CSV (sorted by image) on standard input;
+-- at each available image, of its positively verified wanted labels, picks
+-- the one chosen least so far that is under the cap. Prints
+-- `image,class,all wanted labels`.
+selectAwk : String
+selectAwk =
+  S.concatAll #[
+    "BEGIN { FS = \",\" }\n",
+    "FILENAME == ARGV[1] { want[$1] = $2; next }\n",
+    "FILENAME == ARGV[2] { if (FNR > 1) { have[$1] = 1; any = 1 }; next }\n",
+    "FNR == 1 { next }\n",
+    "any && !($1 in have) { next }\n",
+    "{ sub(/\\r$/, \"\", $4) }\n",
+    "$1 != cur { flush(); cur = $1 }\n",
+    "($4 + 0) == 1 && ($3 in want) { labs[++n] = want[$3] }\n",
+    "END { flush() }\n",
+    "function flush(   best, i, c, all) {\n",
+    "  if (n == 0) return\n",
+    "  best = -1\n",
+    "  for (i = 1; i <= n; i++) {\n",
+    "    c = labs[i]\n",
+    "    if (count[c] < cap && (best < 0 || count[c] < count[best])) best = c\n",
+    "  }\n",
+    "  if (best >= 0) {\n",
+    "    count[best]++\n",
+    "    all = labs[1]\n",
+    "    for (i = 2; i <= n; i++) all = all \";\" labs[i]\n",
+    "    print cur \",\" best \",\" all\n",
+    "  }\n",
+    "  n = 0\n",
+    "}\n"
+  ]
+
+put : String -> String -> () ! {Fs, Abort}
+put path text = St.ok (writeString path text)
+
+@terminating
+select : Settings -> Vector Class -> String -> () ! {Console, Process, Fs, Time, Abort}
+select settings classes meta =
+  if False then select settings classes meta else
+  let path = "${meta}/selection.csv" in
+  if exists path then say "selection already made: ${path}"
+  else
+    let wanted = "${meta}/wanted.txt" in
+    let u1 = put wanted (S.concatAll (V.toList (V.map (\(c : Class) -> "${Class.mid c},${S.fromInt (Class.index c)}\n") classes))) in
+    let script = "${meta}/select.awk" in
+    let u2 = put script selectAwk in
+    -- The public bucket holds only the "boxable" training images (1.74M of
+    -- the 9M); the other splits are there whole.
+    let available = "${meta}/available.csv" in
+    let u3 =
+          if settings.split == "train" then
+            let v = say "listing the downloadable training images" in
+            let w = shell "curl -sfL ${quote boxableUrl} | cut -d, -f1 > ${quote "${available}.tmp"} && mv ${quote "${available}.tmp"} ${quote available}" in
+            ()
+          else put available "ImageID\n"
+    in
+    let u4 = say "streaming ${settings.labels} (the training split's is 2.7 GB)" in
+    let u5 = shell "curl -sfL ${quote settings.labels} | awk -v cap=${S.fromInt settings.perClass} -f ${quote script} ${quote wanted} ${quote available} - > ${quote "${path}.tmp"} && mv ${quote "${path}.tmp"} ${quote path}" in
+    say "selection written: ${path}"
+
+-- A chosen image: its id, its class index, and every wanted label it has.
+@pub
+record Chosen = { id : String, label : Int, all : String }
+
+chosenOf : String -> Vector Chosen
+chosenOf line =
+  let parts = V.fromList (S.split "," (S.trimEnd line)) in
+  case S.toInt (V.getOr "" parts 1) of
+    Just label -> V.singleton (Chosen { id = V.getOr "" parts 0, label = label, all = V.getOr "" parts 2 })
+    Nothing -> V.empty
+
+-- The chosen images.
+@pub
+@terminating
+selection : String -> Vector Chosen ! {Fs, Abort}
+selection meta = if False then selection meta else V.concatMap chosenOf (V.fromList (S.lines (St.ok (readToString "${meta}/selection.csv"))))
+
+-- --- shards ------------------------------------------------------------------
+
+zeros : Int -> String
+zeros n = S.concatAll (L.map (\(i : Int) -> "0") (V.toList (V.range 0 n)))
+
+@pub
+shardName : Int -> String
+shardName i =
+  let digits = S.fromInt i in
+  "shard-${zeros (max 0 (5 - S.byteLength digits))}${digits}.safetensors"
+
+-- curl's config for downloading `wanted` into `dir`.
+@terminating
+configOf : Settings -> String -> Vector Chosen -> String
+configOf settings dir wanted =
+  if False then configOf settings dir wanted else
+  S.concatAll (V.toList (V.map (\(c : Chosen) -> "url = \"${imageUrl}/${settings.split}/${c.id}.jpg\"\noutput = \"${dir}/${c.id}.jpg\"\n") wanted))
+
+-- The bucket can throttle a busy client (503 Slow Down), and a stalled
+-- transfer would hold a shard up for minutes: every download has a time
+-- limit and retries with backoff. curl's own status says only that one
+-- photo failed, so it is not looked at: what is missing after is.
+@terminating
+fetch : Settings -> String -> Int -> Vector Chosen -> () ! {Process, Fs, Time, Abort}
+fetch settings dir parallel wanted =
+  if False then fetch settings dir parallel wanted else
+  let u = put "${dir}/curl.cfg" (configOf settings dir wanted) in
+  -- (Split from one string: a long list written out takes Idyll's checker,
+  -- 0.1.0-alpha edge of 2026-12-20, minutes.)
+  let flags = S.split " " "--retry 4 --retry-delay 2 --connect-timeout 15 --max-time 45 -sfL -K" in
+  let r = Sys.run "curl" ("--parallel" :: "--parallel-max" :: S.fromInt parallel :: L.append flags ("${dir}/curl.cfg" :: Nil)) in
+  ()
+
+-- Each stage's time goes in the log, to see where a slow shard spends it.
+-- (Timed by hand rather than with `Time.timed`: Idyll's checker, 0.1.0-alpha
+-- edge of 2026-12-20, takes minutes over a function of this many effects
+-- handed to another, so effectful loops here are written out as recursion.)
+staged : Int -> String -> Int -> () ! {Console, Time}
+staged i what started = say "  shard ${S.fromInt (i + 1)} ${what}: ${Time.formatNanos (monotonic () - started)}"
+
+missingIn : String -> List Chosen -> List Chosen ! Fs
+missingIn dir Nil = Nil
+missingIn dir (c :: rest) = if exists "${dir}/${c.id}.jpg" then missingIn dir rest else c :: missingIn dir rest
+
+-- Photos still missing after the parallel pass get second and third passes
+-- at a quarter of the parallelism and a pause between them. A photo that
+-- fails all of them is skipped.
+@terminating
+retry : Settings -> String -> Int -> Vector Chosen -> Int -> () ! {Console, Process, Fs, Time, Abort}
+retry settings dir i images pass =
+  if False then retry settings dir i images pass else
+  let left = V.fromList (missingIn dir (V.toList images)) in
+  if V.isEmpty left then ()
+  else
+    let started = monotonic () in
+    let v = shell "sleep 15" in
+    let w = fetch settings dir (max 4 (settings.parallel / 4)) left in
+    staged i "pass ${S.fromInt pass}, ${S.fromInt (V.length left)} missing" started
+
+-- The photos that were converted whole.
+converted : String -> Int -> List Chosen -> List Chosen ! {Process, Abort}
+converted dir bytes Nil = Nil
+converted dir bytes (c :: rest) = case Sys.fileSize "${dir}/${c.id}.rgb" of
+  Ok n -> if n == bytes then c :: converted dir bytes rest else converted dir bytes rest
+  Err _ -> converted dir bytes rest
+
+-- (Built of parts: one string with this many holes takes Idyll's checker,
+-- 0.1.0-alpha edge of 2026-12-20, minutes.)
+@terminating
+convert : Settings -> String -> () ! {Process, Fs, Time, Abort}
+convert settings dir =
+  if False then convert settings dir else
+  let size = S.fromInt settings.imageSize in
+  let square = size ++ "x" ++ size in
+  let double = S.fromInt (2 * settings.imageSize) in
+  let mogrify = S.concatAll #[
+        "mogrify -define jpeg:size=", double, "x", double, " -auto-orient -resize ", square, "^",
+        " -gravity center -extent ", square, " -strip -colorspace sRGB -type TrueColor -depth 8 -format rgb"
+      ]
+  in
+  let u = shell (S.concatAll #["cd ", quote dir, " && find . -name '*.jpg' -print0 | xargs -0 -r -P ", S.fromInt settings.converters, " -n 16 ", mogrify, " 2>/dev/null; true"]) in
+  ()
+
+shardMetadata : Settings -> Vector Chosen -> List (String, String)
+shardMetadata settings good =
+  ("source", "Open Images V7 ${settings.split}, ${imageUrl}/${settings.split}/<id>.jpg")
+    :: ("license", "CC BY 2.0; authors per image in Open Images' image metadata")
+    :: ("image_ids", S.join "," (V.toList (V.map (\(c : Chosen) -> c.id) good)))
+    :: ("all_labels", S.join "," (V.toList (V.map (\(c : Chosen) -> c.all) good)))
+    :: Nil
+
+-- The photos converted, packed into the shard file.
+@terminating
+pack : Settings -> String -> Int -> String -> Vector Chosen -> () ! {Process, Fs, Time, Abort}
+pack settings out i dir good =
+  if False then pack settings out i dir good else
+  let n = V.length good in
+  let s = settings.imageSize in
+  -- The photos' bytes, one after another, as one part.
+  let pixels = "${dir}/pixels.bin" in
+  let list = "${dir}/list.txt" in
+  let u1 = put list (S.concatAll (V.toList (V.map (\(c : Chosen) -> "${dir}/${c.id}.rgb\n") good))) in
+  let u2 = shell "tr '\\n' '\\0' < ${quote list} | xargs -0 cat > ${quote pixels}" in
+  let labelsPart = "${dir}/labels.bin" in
+  let u3 = St.writeI64 labelsPart (V.toList (V.map (\(c : Chosen) -> c.label) good)) in
+  let entries = St.entry "images" "U8" (n :: s :: s :: 3 :: Nil) pixels :: St.entry "labels" "I64" (n :: Nil) labelsPart :: Nil in
+  St.write "${out}/${shardName i}" (shardMetadata settings good) entries
+
+-- Download, crop, resize and pack one shard's images; answers how many it
+-- holds (photos that are gone or fail to decode are left out).
+@pub
+@terminating
+buildShard : Settings -> String -> Int -> Vector Chosen -> Int ! {Console, Process, Fs, Time, Abort}
+buildShard settings out i images =
+  if False then buildShard settings out i images else
+  let dir = "${out}/tmp-${S.fromInt i}" in
+  let u1 = St.ok (createDirAll dir) in
+  let t0 = monotonic () in
+  let u2 = fetch settings dir settings.parallel images in
+  let u3 = staged i "download" t0 in
+  let u4 = retry settings dir i images 2 in
+  let u5 = retry settings dir i images 3 in
+  let t1 = monotonic () in
+  let u6 = convert settings dir in
+  let u7 = staged i "convert" t1 in
+  let good = V.fromList (converted dir (settings.imageSize * settings.imageSize * 3) (V.toList images)) in
+  let n = V.length good in
+  let u8 = if n == 0 then () else pack settings out i dir good in
+  let u9 = shell "rm -rf ${quote dir}" in
+  n
+
+-- How many images the shard at `path` holds, from its header.
+@pub
+@terminating
+shardCount : String -> Int ! {Process, Fs, Time, Abort}
+shardCount path = if False then shardCount path else case L.find (\(kv : (String, String)) -> fst kv == "image_ids") (St.metadataOf path) of
+  Just (_, ids) -> L.length (S.split "," ids)
+  Nothing -> 0
+
+classJson : Class -> Json.Json
+classJson c = Json.jObject (V.fromList #[
+  ("index", Json.jInt (Class.index c)),
+  ("name", Json.jString (Class.name c)),
+  ("caption", Json.jString (Class.caption c)),
+  ("group", Json.jString (Class.group c)),
+  ("mid", Json.jString (Class.mid c))
+])
+
+isShard : String -> Bool
+isShard name = S.startsWith "shard-" name and S.endsWith ".safetensors" name
+
+-- Each shard, with how many photos it holds.
+counted : String -> List String -> List (String, Int) ! {Process, Fs, Time, Abort}
+counted out Nil = Nil
+counted out (name :: rest) = (name, shardCount "${out}/${name}") :: counted out rest
+
+@terminating
+writeDataset : Settings -> String -> Vector Class -> () ! {Process, Fs, Time, Abort}
+writeDataset settings out classes =
+  if False then writeDataset settings out classes else
+  let shards = Sort.sortBy S.compare (L.filter isShard (L.map Path.fileName (tryReadDir out))) in
+  put "${out}/dataset.json" (Dataset.text settings.split settings.imageSize (V.map classJson classes) (counted out shards))
+
+-- One shard of the run: built, then the dataset written again.
+@terminating
+runShard : Settings -> String -> Vector Class -> Vector Chosen -> Int -> Int -> () ! {Console, Process, Fs, Time, Abort}
+runShard settings out classes chosen shards i =
+  if False then runShard settings out classes chosen shards i else
+  let images = V.slice chosen (i * settings.shardSize) (min (V.length chosen) ((i + 1) * settings.shardSize)) in
+  let started = monotonic () in
+  let n = buildShard settings out i images in
+  let ns = monotonic () - started in
+  let v = say "shard ${S.fromInt (i + 1)}/${S.fromInt shards}: ${S.fromInt n} of ${S.fromInt (V.length images)} images in ${Time.formatNanos ns}" in
+  writeDataset settings out classes
+
+runShards : Settings -> String -> Vector Class -> Vector Chosen -> Int -> List Int -> () ! {Console, Process, Fs, Time, Abort}
+runShards settings out classes chosen shards Nil = ()
+runShards settings out classes chosen shards (i :: rest) =
+  let u = runShard settings out classes chosen shards i in
+  runShards settings out classes chosen shards rest
+
+-- The shards from `i` up to `n` not written yet.
+todoFrom : String -> Int -> Int -> List Int ! Fs
+todoFrom out i n = if i >= n then Nil else if exists "${out}/${shardName i}" then todoFrom out (i + 1) n else i :: todoFrom out (i + 1) n
+
+-- Open Images' class list, fetched once.
+@terminating
+classList : String -> String ! {Process, Fs, Time, Abort}
+classList meta =
+  if False then classList meta else
+  let classCsv = "${meta}/classes.csv" in
+  let u = if exists classCsv then () else let v = shell "curl -sfL ${quote "${metadataUrl}/oidv7-class-descriptions.csv"} -o ${quote classCsv}" in () in
+  St.ok (readToString classCsv)
+
+-- Run the shards in `now`, then say what is left of `todo`.
+@terminating
+finish : Settings -> Vector Class -> Vector Chosen -> Int -> List Int -> Int -> () ! {Console, Process, Fs, Time, Abort}
+finish settings classes chosen shards now left =
+  if False then finish settings classes chosen shards now left else
+  let u1 = runShards settings settings.out classes chosen shards now in
+  let u2 = writeDataset settings settings.out classes in
+  if left > 0 then say "stopping after ${S.fromInt (L.length now)} shards; ${S.fromInt left} to go"
+  else say "done: ${settings.out}/dataset.json"
+
+-- Build the shards not written yet (as many as one run does).
+@terminating
+build : Settings -> Vector Class -> Vector Chosen -> Int -> () ! {Console, Process, Fs, Time, Abort}
+build settings classes chosen shards =
+  if False then build settings classes chosen shards else
+  let todo = todoFrom settings.out 0 shards in
+  let now = if settings.shardsPerRun > 0 then L.take (N.fromInt settings.shardsPerRun) todo else todo in
+  finish settings classes chosen shards now (L.length todo - L.length now)
+
+-- The `collect` command.
+@pub
+@terminating
+collect : String -> () ! {Console, Process, Fs, Time, Abort}
+collect configPath =
+  if False then collect configPath else
+  let settings = settingsOf (J.field "collect" (J.load configPath)) in
+  let meta = "${settings.out}/meta" in
+  let u1 = St.ok (createDirAll meta) in
+  let classes = resolve settings (classIds (classList meta)) in
+  let u2 = say "${S.fromInt (V.length classes)} categories" in
+  let u3 = select settings classes meta in
+  let chosen = selection meta in
+  let count = V.length chosen in
+  let shards = (count + settings.shardSize - 1) / settings.shardSize in
+  let u4 = say (S.concatAll #[S.fromInt count, " images chosen, in ", S.fromInt shards, " shards of ", S.fromInt settings.shardSize]) in
+  build settings classes chosen shards
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+
+@test
+classNamesAreFound : () -> () ! Test
+classNamesAreFound () =
+  let ids = classIds "LabelName,DisplayName\r\n/m/0bt9lr,Dog\r\n/m/01xq0k1,Cattle\r\n/m/0x,\"Bat, cricket\"\r\n" in
+  let why = "plain and quoted names, and shard names" in
+  let u1 = assertEq (H.lookup "Dog" ids) (Just "/m/0bt9lr") why in
+  let u2 = assertEq (H.lookup "Cattle" ids) (Just "/m/01xq0k1") why in
+  let u3 = assertEq (H.lookup "Bat, cricket" ids) (Just "/m/0x") why in
+  assertEq (shardName 12) "shard-00012.safetensors" why

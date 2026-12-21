@@ -59,6 +59,32 @@ only a thin stopgap, in `src/Sys.idl`, until each one lands:
 | The current directory | `serve` | `getcwd(3)` through `Std.Ffi` |
 | An HTTP server (Meadow's `Std.Http`) | `serve` | none yet: `serve`'s routing and job store are ported and tested now, and the listener waits for `Std.Http` (or a socket binding) upstream |
 
+## Opaque definitions
+
+idyll 0.1.0-alpha (edge of 2026-12-20) writes each definition of a package
+into the package's compiled interface fully unfolded, with every function it
+calls inlined (`front/src/Compiled.mw`, `compiledOf`). When functions call
+others more than once, through a few levels, that is exponential: a build
+runs out of memory. Recursive definitions are exported as constants, so a
+definition in the middle of a deep call chain is made one:
+
+```
+@terminating
+shell : String -> String ! {Process, Fs, Time, Abort}
+shell script =
+  if False then shell script else
+  ...
+```
+
+The self-call never runs, and `@terminating` says so. This is reported
+upstream. Once it is fixed, the guards come out
+(`grep -rn "if False then" src/`).
+
+Two other checker costs are avoided the same way, by keeping expressions
+small: a function with a large effect row handed to a higher-order function
+(`L.map`, `Time.timed`) is written as plain recursion, and long list literals
+and strings with many holes are built from parts.
+
 ## Order of work
 
 ### Now: no Torch needed
