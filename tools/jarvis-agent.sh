@@ -7,8 +7,8 @@
 # The instance's startup script (tools/jarvis.sh `bootstrap`) clones this
 # repository from GitHub and starts this. It then:
 #
-# 1. installs Rust, Meadow, MeadowTorch and its shim under /home (once; /home
-#    survives a pause),
+# 1. installs Rust, Meadow, MeadowTorch and its shim, and Idyll and IdyllTorch
+#    and its shim, under /home (once; /home survives a pause),
 # 2. serves /home/www read-only on `port`, under /<token>/: the logs, every
 #    run's metrics, samples and checkpoints, and status.json,
 # 3. every minute pulls `branch` and runs the jobs in jarvis/jobs.txt that have
@@ -16,6 +16,9 @@
 #
 # jobs.txt: one job per line, `<id> <command...>`, where the command is
 #   collect <config> | train <config> | sample <args...>   (meadow run . -- ...)
+#   idyll <command> <args...>                              (idyll run . -- ...: the
+#                                                           commands ported to Idyll,
+#                                                           docs/idyll-port.md)
 #   sh <shell command>                                     (in /home/genera)
 #   stop <id>                                              (kill a running job)
 #   now <shell command>     (runs at once, beside the running job: for looking
@@ -28,9 +31,10 @@ branch=${1:?branch}
 token=${2:?token}
 port=${3:-6006}
 
-export CARGO_HOME=/home/.cargo RUSTUP_HOME=/home/.rustup MEADOW_HOME=/home/.meadow
-export PATH=/home/.cargo/bin:/home/.meadow/bin:$PATH
+export CARGO_HOME=/home/.cargo RUSTUP_HOME=/home/.rustup MEADOW_HOME=/home/.meadow IDYLL_HOME=/home/.idyll
+export PATH=/home/.cargo/bin:/home/.meadow/bin:/home/.idyll/bin:$PATH
 export MEADOW_THREADS=1 MEADOW_TORCH_LIB=/home/.local/lib/libmeadow_torch.so
+export IDYLL_TORCH_LIB=/home/.local/lib/libidyll_torch.so
 mkdir -p /home/logs /home/jobs /home/www
 note() { echo "$(date -u +%FT%TZ) $*"; }
 
@@ -53,7 +57,9 @@ setup() {
   fi
   # MeadowTorch follows its main branch: pulled at every start, and the shim
   # rebuilt when the checkout moved (or was never built).
-  [ -d /home/MeadowTorch ] || git clone -q https://github.com/meadow-lang/MeadowTorch /home/MeadowTorch
+  # (MeadowTorch is archived at mcdearman/MeadowTorch; meadow-lang/MeadowTorch
+  # is now another repository.)
+  [ -d /home/MeadowTorch ] || git clone -q https://github.com/mcdearman/MeadowTorch /home/MeadowTorch
   (cd /home/MeadowTorch && git checkout -q -- . && git pull -q) || note "setup: MeadowTorch pull failed"
   built=$(cat /home/.local/lib/meadow_torch.rev 2>/dev/null)
   head=$(git -C /home/MeadowTorch rev-parse HEAD)
@@ -65,9 +71,35 @@ setup() {
     echo "$head" > /home/.local/lib/meadow_torch.rev
     note "setup: MeadowTorch shim built at $(git -C /home/MeadowTorch log --oneline -1)"
   fi
-  # Genera's Meadow.toml finds MeadowTorch beside it.
-  [ -e /home/MeadowTorch ] || return 1
-  note "setup: done ($(meadow --version 2>&1 | head -1))"
+  # Idyll follows its master branch, built from source as its install script
+  # builds it (the Rust driver), and rebuilt when master has moved.
+  [ -d /home/idyll ] || git clone -q https://github.com/idyll-org/Idyll /home/idyll
+  (cd /home/idyll && git checkout -q -- . && git pull -q) || note "setup: idyll pull failed"
+  ibuilt=$(cat /home/.idyll/idyll.rev 2>/dev/null)
+  ihead=$(git -C /home/idyll rev-parse HEAD)
+  if ! command -v idyll >/dev/null || [ "$ibuilt" != "$ihead" ]; then
+    (cd /home/idyll && scripts/install.sh --no-modify-path) > /home/logs/setup-idyll.log 2>&1 ||
+      { note "setup: idyll failed"; tail -20 /home/logs/setup-idyll.log; return 1; }
+    mkdir -p /home/.idyll && echo "$ihead" > /home/.idyll/idyll.rev
+    note "setup: Idyll built at $(git -C /home/idyll log --oneline -1)"
+  fi
+  # IdyllTorch follows its main branch, as MeadowTorch does.
+  [ -d /home/IdyllTorch ] || git clone -q https://github.com/mcdearman/IdyllTorch /home/IdyllTorch
+  (cd /home/IdyllTorch && git checkout -q -- . && git pull -q) || note "setup: IdyllTorch pull failed"
+  tbuilt=$(cat /home/.local/lib/idyll_torch.rev 2>/dev/null)
+  thead=$(git -C /home/IdyllTorch rev-parse HEAD)
+  if [ ! -f /home/.local/lib/libidyll_torch.so ] || [ "$tbuilt" != "$thead" ]; then
+    LIBTORCH=$(python -c 'import os, torch; print(os.path.dirname(torch.__file__))')
+    export LIBTORCH
+    (cd /home/IdyllTorch && PREFIX=/home/.local shim/build.sh install) > /home/logs/setup-idyll-shim.log 2>&1 ||
+      { note "setup: IdyllTorch shim failed"; tail -20 /home/logs/setup-idyll-shim.log; return 1; }
+    echo "$thead" > /home/.local/lib/idyll_torch.rev
+    note "setup: IdyllTorch shim built at $(git -C /home/IdyllTorch log --oneline -1)"
+  fi
+  # Genera's Meadow.toml finds MeadowTorch beside it, and its Idyll.toml
+  # IdyllTorch.
+  [ -e /home/MeadowTorch ] && [ -e /home/IdyllTorch ] || return 1
+  note "setup: done ($(meadow --version 2>&1 | head -1); $(idyll --version 2>&1 | head -1))"
 }
 
 serve() {
@@ -147,6 +179,7 @@ tick() {
     local line
     case "$cmd" in
       sh) line="$rest" ;;
+      idyll) line="idyll run . -- $rest" ;;
       *) line="meadow run . -- $cmd $rest" ;;
     esac
     note "start $id: $line"

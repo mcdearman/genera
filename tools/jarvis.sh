@@ -12,9 +12,9 @@
 #
 # How it works: `up` uploads a startup script to Jarvis Labs that clones this
 # repository from GitHub at the current branch and starts
-# tools/jarvis-agent.sh. The agent installs Meadow and MeadowTorch, pulls the
-# branch every minute, and runs the jobs listed in jarvis/jobs.txt that have
-# not run yet. So to run something, add a line to jarvis/jobs.txt, commit and
+# tools/jarvis-agent.sh. The agent installs Meadow and MeadowTorch, and Idyll
+# and IdyllTorch, pulls the branch every minute, and runs the jobs listed in
+# jarvis/jobs.txt that have not run yet. So to run something, add a line to jarvis/jobs.txt, commit and
 # push the branch:
 #
 #   collect-1 collect configs/collect-openimages.json
