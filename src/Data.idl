@@ -1,0 +1,193 @@
+-- Data: the dataset `Collect` writes, loaded for training.
+--
+-- Every shard is read, brought to the training resolution (averaged down
+-- from the collected one, then rounded back to whole 8-bit values), and kept
+-- whole on `device` as `UInt8` (N, 3, H, W): 266k images at 64 px are 3.3 GB,
+-- a quarter of what they were as float32. Batches are drawn at random with
+-- replacement, turned into float [-1, 1] after they are picked, and half of
+-- them mirrored left to right.
+
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Exn (throw)
+use Std.Tuple (fst, snd)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Nn as Nn
+use Fields as J
+use Std.Json (Json)
+
+-- A class of the dataset.
+@pub
+record DataClass = { index : Int, name : String, caption : String }
+
+-- The dataset's description: its classes and shards.
+@pub
+record Info = { dir : String, imageSize : Int, count : Int, classes : Vector DataClass, shards : List String }
+
+-- A dataset loaded: every image and label, on one device.
+@pub
+record Dataset = { info : Info, images : Tensor, labels : Tensor, count : Int, resolution : Int, reversed : Tensor }
+
+classOf : Json -> DataClass ! Abort
+classOf c = DataClass { index = J.int (J.field "index" c), name = J.text (J.field "name" c), caption = J.text (J.field "caption" c) }
+
+@pub
+describe : String -> Info ! {Fs, Abort}
+describe dir =
+  let json = J.load (dir ++ "/dataset.json") in
+  Info {
+    dir = dir,
+    imageSize = J.int (J.field "image_size" json),
+    count = J.int (J.field "count" json),
+    classes = V.map classOf (J.items (J.field "classes" json)),
+    shards = V.toList (V.map (\(s : Json) -> J.text (J.field "file" s)) (J.items (J.field "shards" json)))
+  }
+
+-- 8-bit images, any integer or float dtype holding 0..255, as float32
+-- values in [-1, 1].
+@pub
+floatImages : Tensor -> Tensor ! T.Torch
+floatImages bytes = T.addScalar (0.0 - 1.0) (T.mulScalar (1.0 / 127.5) (T.cast T.Float32 bytes))
+
+-- Images (N, H, W, 3) of 8-bit values, as collected `from` pixels a side, as
+-- `UInt8` (N, 3, H, W) at `to` pixels: each block of pixels averaged, and the
+-- average rounded to the nearest whole value (half to even). At the collected
+-- size nothing is averaged and the bytes are the collected ones.
+@pub
+atResolution : Int -> Int -> Tensor -> Tensor ! T.Torch
+atResolution from to images =
+  let channelsFirst = Nn.permute (0 :: 3 :: 1 :: 2 :: Nil) images in
+  if from == to then T.cast T.UInt8 channelsFirst
+  else T.cast T.UInt8 (T.round (Nn.shrink from to (T.cast T.Float32 channelsFirst)))
+
+-- One shard's images at `resolution` and its labels, on the CPU, kept past
+-- the scope they are read in.
+shard : Info -> Int -> String -> (Tensor, Tensor) ! T.Torch
+shard info resolution name = T.scope (\(u : ()) ->
+  let w = T.openWeights (Info.dir info ++ "/" ++ name) in
+  let images = atResolution (Info.imageSize info) resolution (T.weight w "images") in
+  let labels = T.weight w "labels" in
+  let c = T.closeWeights w in
+  (T.keep images, T.keep labels))
+
+shards : Info -> Int -> List String -> List (Tensor, Tensor) ! T.Torch
+shards info resolution Nil = Nil
+shards info resolution (name :: rest) = shard info resolution name :: shards info resolution rest
+
+-- Column indices in reverse, for mirroring.
+reversedOn : Device -> Int -> Tensor ! T.Torch
+reversedOn device n = T.to device (T.fromInts (n :: Nil) (L.reverse (V.toList (V.range 0 n))))
+
+-- Every image of the dataset in `dir`, at `resolution` pixels, on `device`:
+-- `images` is `UInt8` (N, 3, resolution, resolution), `labels` `Int64` (N).
+-- `floatImages` makes float ones of any part of it.
+@pub
+@terminating
+load : String -> Int -> Device -> Dataset ! {T.Torch, Fs, Abort}
+load dir resolution device =
+  if False then load dir resolution device else
+  let info = describe dir in
+  let u = case Info.shards info of
+        Nil -> throw ("data: " ++ dir ++ " has no shards yet (run collect)")
+        _ -> ()
+  in
+  -- Each shard is shrunk on the CPU and the whole set moved once, so the
+  -- device never holds the parts and their concatenation together.
+  T.scope (\(v : ()) ->
+    let parts = shards info resolution (Info.shards info) in
+    let images = T.keep (T.to device (T.cat 0 (L.map fst parts))) in
+    let labels = T.keep (T.to device (T.cat 0 (L.map snd parts))) in
+    Dataset { info = info, images = images, labels = labels, count = T.size images 0, resolution = resolution, reversed = T.keep (reversedOn device resolution) })
+
+-- The images at `index` (an `Int64` tensor) as float [-1, 1], and their
+-- labels, on `device`; with `flips`, a float 0/1 per image, those at 1 are
+-- mirrored.
+@pub
+batchOf : Dataset -> Tensor -> Maybe Tensor -> Device -> (Tensor, Tensor) ! T.Torch
+batchOf ds index flips device =
+  let at = T.to (T.device (Dataset.images ds)) index in
+  let bytes = T.to device (T.indexSelect 0 at (Dataset.images ds)) in
+  let labels = T.to device (T.indexSelect 0 at (Dataset.labels ds)) in
+  case flips of
+    Nothing -> (floatImages bytes, labels)
+    Just f ->
+      let mirrored = T.indexSelect 3 (T.to device (Dataset.reversed ds)) bytes in
+      let m = T.reshape (T.size index 0 :: 1 :: 1 :: 1 :: Nil) (T.gtScalar 0.5 (T.to device f)) in
+      (floatImages (T.selectWhere m mirrored bytes), labels)
+
+-- A random batch of `size` images, float in [-1, 1], and their labels, on
+-- `device`. The randomness is drawn as it always was (the indices, then the
+-- flips), so a seed picks the same batches it did when the images were held
+-- as floats.
+@pub
+batch : Dataset -> Int -> Bool -> Device -> (Tensor, Tensor) ! T.Torch
+batch ds size flip device =
+  let index = Nn.randIntsOn (T.device (Dataset.images ds)) size (Dataset.count ds) in
+  let flips = if flip then Just (Nn.bernoulliOn device size 0.5) else Nothing in
+  batchOf ds index flips device
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+
+li : List Int -> List Int
+li xs = xs
+
+lf : List Float -> List Float
+lf xs = xs
+
+-- Collected images (N, H, W, 3) of scattered bytes, the same every time: no
+-- test here draws from libtorch's generator, which tests running beside it
+-- share.
+randomBytes : List Int -> Tensor ! T.Torch
+randomBytes shape =
+  let n = L.foldl (\(a : Int) (d : Int) -> a * d) 1 shape in
+  T.cast T.UInt8 (T.fromInts shape (V.toList (V.map (\(i : Int) -> (i * 7919 + (i / 13) * 31) % 256) (V.range 0 n))))
+
+-- How the images were loaded when they were held as floats.
+floatPath : Int -> Int -> Tensor -> Tensor ! T.Torch
+floatPath from to images =
+  T.addScalar (0.0 - 1.0) (T.mulScalar (1.0 / 127.5) (Nn.shrink from to (Nn.permute (li #[0, 3, 1, 2]) (T.cast T.Float32 images))))
+
+worst : Tensor -> Tensor -> Float ! T.Torch
+worst a b = T.item (T.amax (T.abs (T.sub a b)))
+
+@test
+bytesAtTheTrainingSizeAreTheFloatPathRounded : () -> () ! {Test, Process}
+bytesAtTheTrainingSizeAreTheFloatPathRounded () =
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let collected = randomBytes (li #[5, 16, 16, 3]) in
+        let same = atResolution 16 16 collected in
+        let shrunk = atResolution 16 4 collected in
+        let below = worst (floatImages shrunk) (floatPath 16 4 collected) in
+        -- Half a step of 8 bits at most, in [-1, 1]: 0.5 / 127.5.
+        (T.dtype shrunk == T.UInt8, T.shape shrunk, worst (floatImages same) (floatPath 16 16 collected), below <= 0.5 / 127.5 + 0.000001, below > 0.0))))
+  in assertEq got (Ok (True, li #[5, 3, 4, 4], 0.0, True, True)) "equal at the collected size, within rounding below it"
+
+@test
+batchesAreTheOnesTheFloatImagesGave : () -> () ! {Test, Process}
+batchesAreTheOnesTheFloatImagesGave () =
+  -- Fixed indices and flips, not libtorch's generator, which tests running
+  -- beside this one share.
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let collected = randomBytes (li #[7, 8, 8, 3]) in
+        let floats = floatPath 8 8 collected in
+        let info = Info { dir = "", imageSize = 8, count = 7, classes = V.empty, shards = Nil } in
+        let ds = Dataset { info = info, images = atResolution 8 8 collected, labels = T.fromInts (li #[7]) (li #[0, 1, 2, 3, 4, 5, 6]), count = 7, resolution = 8, reversed = T.fromInts (li #[8]) (li #[7, 6, 5, 4, 3, 2, 1, 0]) } in
+        let index = T.fromInts (li #[6]) (li #[3, 0, 6, 3, 5, 1]) in
+        let flips = T.fromFloats (li #[6]) (lf #[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]) in
+        -- The float-held batch, as `batch` made it then.
+        let images = T.indexSelect 0 index floats in
+        let mirrored = T.indexSelect 3 (Dataset.reversed ds) images in
+        let m = T.reshape (li #[6, 1, 1, 1]) flips in
+        let old = T.add (T.mul m mirrored) (T.mul (T.addScalar 1.0 (T.neg m)) images) in
+        let flipped = batchOf ds index (Just flips) T.Cpu in
+        let plain = batchOf ds index Nothing T.Cpu in
+        let drawn = fst (batch ds 5 True T.Cpu) in
+        let b = fst flipped in
+        let inRange = T.item (T.amax drawn) <= 1.0 and T.item (T.amin drawn) >= 0.0 - 1.0 in
+        (T.dtype b == T.Float32, worst old b, worst images (fst plain), T.toInts (snd flipped), T.shape drawn, inRange))))
+  in assertEq got (Ok (True, 0.0, 0.0, li #[3, 0, 6, 3, 5, 1], li #[5, 3, 8, 8], True)) "the same images, flips and labels as the float path"
