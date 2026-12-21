@@ -1,0 +1,669 @@
+-- QwenDit: the diffusion transformer of Qwen-Image (Apache 2.0,
+-- https://huggingface.co/Qwen/Qwen-Image), `QwenImageTransformer2DModel` in
+-- diffusers, ported to answer exactly what diffusers answers from the same
+-- weights.
+--
+-- It is an MMDiT: 60 dual-stream blocks over two token sequences, the text
+-- (from Qwen2.5-VL's hidden states) and the image (2 x 2 patches of the VAE's
+-- 16-channel latent, 64 values a token). Each block has, per stream, its own
+-- adaLN modulation, q/k/v projections with RMS-normalized queries and keys,
+-- output projection and GELU MLP; the two meet only in one attention over the
+-- concatenation [text, image]. The timestep alone conditions the modulation:
+-- the text acts only through attention. At the end only the image stream is
+-- kept, modulated once more and projected to the velocity of each patch.
+--
+-- Positions are rotary in three axes (frame, row, column), 16 + 56 + 56 of a
+-- head's 128 dimensions. For editing (Qwen-Image-Edit) the image tokens are
+-- the output's followed by the source image's latents, and the source sits
+-- one frame on (`ropeFor`); nothing else changes, and the caller keeps only
+-- the output's part of the prediction. Rows and columns are centred: an image h patches
+-- high has rows -(h - h/2) .. h/2 - 1, so a larger image extends the grid
+-- outwards instead of stretching it. Text token j sits at position
+-- max(h/2, w/2) + j on all three axes, just past the image. As in diffusers,
+-- the rotation turns consecutive pairs of a head's values (complex numbers
+-- made by `view_as_complex`), not the two halves; here it is done with real
+-- operations on (re, im) pairs.
+--
+-- Precision follows diffusers: weights and activations are in the load dtype
+-- (float32 for the tests, bfloat16 on the GPU), while the layer norms, RMS
+-- norms, the tanh-GELU, the rotary rotation and the sinusoidal timestep
+-- features compute in float32 and round back, as PyTorch's kernels and the
+-- diffusers code do.
+--
+-- Attention has no mask. diffusers masks text padding with
+-- `encoder_hidden_states_mask`, but the pipeline drops the mask when every
+-- token is valid, which is always so for one prompt per batch (the text
+-- encoder trims to the prompt's length). A batch of prompts of different
+-- lengths would need the mask, and is refused here by requiring
+-- `textLength` to be the text's whole length.
+--
+-- Memory: at full size the weights are 41 GB in bfloat16. `forward` runs
+-- without gradients, and each block, and each attention and MLP inside it, in
+-- a scope of its own, so that only the two streams pass from one block to
+-- the next.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.String as S
+use Std.Bool (not)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Num.Float as F
+use Std.Num.Int (max)
+use Std.Exn (throw)
+use Std.Json (Json)
+use Std.Tuple (fst, snd)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Fields as J
+use Hub as Hub
+use Nn as Nn
+
+-- --- the shape of the model --------------------------------------------------
+
+@pub
+record Config = {
+  patch : Int,
+  inChannels : Int,
+  outChannels : Int,
+  layers : Int,
+  heads : Int,
+  headDim : Int,
+  dim : Int,
+  textDim : Int,
+  axes : Vector Int,
+  theta : Float
+}
+
+showInts : Vector Int -> String
+showInts xs = "[" ++ S.join ", " (V.toList (V.map S.fromInt xs)) ++ "]"
+
+-- The shape a diffusers `config.json` gives, refusing the variants (edit
+-- models' zero-cond-t, layered rope, extra timestep conditions) this port
+-- does not implement.
+@pub
+configOf : Json -> Config ! Abort
+configOf json =
+  let heads = J.int (J.field "num_attention_heads" json) in
+  let headDim = J.int (J.field "attention_head_dim" json) in
+  let axes = J.ints (J.field "axes_dims_rope" json) in
+  let options = "zero_cond_t" :: "use_additional_t_cond" :: "use_layer3d_rope" :: "guidance_embeds" :: Nil in
+  let unsupported = L.filter (\(name : String) -> J.boolOr False name json) options in
+  let config = Config {
+        patch = J.int (J.field "patch_size" json),
+        inChannels = J.int (J.field "in_channels" json),
+        outChannels = J.int (J.field "out_channels" json),
+        layers = J.int (J.field "num_layers" json),
+        heads = heads,
+        headDim = headDim,
+        dim = heads * headDim,
+        textDim = J.int (J.field "joint_attention_dim" json),
+        axes = axes,
+        theta = 10000.0
+      }
+  in
+  if not (L.isEmpty unsupported) then abort ("qwen dit: unsupported options [" ++ S.join ", " unsupported ++ "]")
+  else if V.length axes != 3 then abort "qwen dit: axes_dims_rope must have three axes"
+  else if V.sum axes != headDim then abort ("qwen dit: axes_dims_rope " ++ showInts axes ++ " do not add up to the head size " ++ S.fromInt headDim)
+  else if V.any (\(a : Int) -> a % 2 != 0) axes then abort "qwen dit: every rope axis must be even"
+  else config
+
+-- --- weights -----------------------------------------------------------------
+
+linearNames : String -> List String
+linearNames prefix = (prefix ++ ".weight") :: (prefix ++ ".bias") :: Nil
+
+-- The names of block `i`'s weights, as diffusers saves them.
+blockNames : Int -> List String
+blockNames i =
+  let b = "transformer_blocks." ++ S.fromInt i in
+  let projections = "to_q" :: "to_k" :: "to_v" :: "add_q_proj" :: "add_k_proj" :: "add_v_proj" :: "to_out.0" :: "to_add_out" :: Nil in
+  let norms = "norm_q" :: "norm_k" :: "norm_added_q" :: "norm_added_k" :: Nil in
+  let layers = "img_mod.1" :: "txt_mod.1" :: "img_mlp.net.0.proj" :: "img_mlp.net.2" :: "txt_mlp.net.0.proj" :: "txt_mlp.net.2" :: Nil in
+  L.append (L.concatMap (\(p : String) -> linearNames (b ++ ".attn." ++ p)) projections)
+    (L.append (L.map (\(p : String) -> b ++ ".attn." ++ p ++ ".weight") norms)
+      (L.concatMap (\(p : String) -> linearNames (b ++ "." ++ p)) layers))
+
+allBlockNames : Int -> Int -> List String
+allBlockNames i n = if i >= n then Nil else L.append (blockNames i) (allBlockNames (i + 1) n)
+
+-- Every weight the model has, by its diffusers name: what `load` reads.
+@pub
+weightNames : Config -> List String
+weightNames config =
+  let front = L.append (linearNames "img_in") (L.append (linearNames "txt_in") ("txt_norm.weight"
+        :: L.append (linearNames "time_text_embed.timestep_embedder.linear_1") (linearNames "time_text_embed.timestep_embedder.linear_2")))
+  in
+  L.append front (L.append (allBlockNames 0 config.layers) (L.append (linearNames "norm_out.linear") (linearNames "proj_out")))
+
+@pub
+record Linear = { w : Tensor, b : Tensor }
+
+-- One stream's weights in a block.
+@pub
+record Stream = {
+  modulation : Linear,
+  q : Linear, k : Linear, v : Linear,
+  qNorm : Tensor, kNorm : Tensor,
+  out : Linear,
+  up : Linear, down : Linear
+}
+
+@pub
+record Block = { img : Stream, txt : Stream }
+
+@pub
+record Model = {
+  config : Config,
+  dtype : Dtype,
+  device : Device,
+  weights : HashMap String Tensor,
+  imgIn : Linear,
+  txtNorm : Tensor,
+  txtIn : Linear,
+  time1 : Linear,
+  time2 : Linear,
+  blocks : List Block,
+  normOut : Linear,
+  projOut : Linear
+}
+
+at : HashMap String Tensor -> String -> Tensor ! Abort
+at weights name = case H.lookup name weights of
+  Just t -> t
+  Nothing -> abort ("qwen dit: no weight " ++ name)
+
+-- A linear layer's weight and bias.
+linearOf : HashMap String Tensor -> String -> Linear ! Abort
+linearOf weights prefix = Linear { w = at weights (prefix ++ ".weight"), b = at weights (prefix ++ ".bias") }
+
+-- Which names a stream's weights have: the image's, or the text's.
+data Side = Img | Txt
+
+streamOf : HashMap String Tensor -> String -> Side -> Stream ! Abort
+streamOf weights n Side.Img =
+  Stream {
+    modulation = linearOf weights (n ++ "img_mod.1"),
+    q = linearOf weights (n ++ "attn.to_q"), k = linearOf weights (n ++ "attn.to_k"), v = linearOf weights (n ++ "attn.to_v"),
+    qNorm = at weights (n ++ "attn.norm_q.weight"), kNorm = at weights (n ++ "attn.norm_k.weight"),
+    out = linearOf weights (n ++ "attn.to_out.0"),
+    up = linearOf weights (n ++ "img_mlp.net.0.proj"), down = linearOf weights (n ++ "img_mlp.net.2")
+  }
+streamOf weights n Side.Txt =
+  Stream {
+    modulation = linearOf weights (n ++ "txt_mod.1"),
+    q = linearOf weights (n ++ "attn.add_q_proj"), k = linearOf weights (n ++ "attn.add_k_proj"), v = linearOf weights (n ++ "attn.add_v_proj"),
+    qNorm = at weights (n ++ "attn.norm_added_q.weight"), kNorm = at weights (n ++ "attn.norm_added_k.weight"),
+    out = linearOf weights (n ++ "attn.to_add_out"),
+    up = linearOf weights (n ++ "txt_mlp.net.0.proj"), down = linearOf weights (n ++ "txt_mlp.net.2")
+  }
+
+blockOf : HashMap String Tensor -> Int -> Block ! Abort
+blockOf weights i =
+  let n = "transformer_blocks." ++ S.fromInt i ++ "." in
+  Block { img = streamOf weights n Side.Img, txt = streamOf weights n Side.Txt }
+
+blocksOf : HashMap String Tensor -> Int -> Int -> List Block ! Abort
+blocksOf weights i n = if i >= n then Nil else blockOf weights i :: blocksOf weights (i + 1) n
+
+readAll : Hub.Source -> Dtype -> Device -> List String -> HashMap String Tensor -> HashMap String Tensor ! T.Torch
+readAll source dtype device Nil m = m
+readAll source dtype device (name :: rest) m =
+  readAll source dtype device rest (H.insert name (T.scope (\(u : ()) -> T.keep (Hub.get source dtype device name))) m)
+
+-- The model in the component directory `dir` (a diffusers `transformer/`),
+-- every weight read in `dtype` onto `device`. The weights belong to the scope
+-- `load` is called in, or to nobody outside every scope (see `free`).
+@pub
+@terminating
+load : String -> Dtype -> Device -> Model ! {T.Torch, Fs, Abort}
+load dir dtype device =
+  if False then load dir dtype device else
+  let config = configOf (Hub.config dir) in
+  let source = Hub.open dir in
+  let weights = readAll source dtype device (weightNames config) H.empty in
+  let u = Hub.close source in
+  Model {
+    config = config, dtype = dtype, device = device, weights = weights,
+    imgIn = linearOf weights "img_in",
+    txtNorm = at weights "txt_norm.weight",
+    txtIn = linearOf weights "txt_in",
+    time1 = linearOf weights "time_text_embed.timestep_embedder.linear_1",
+    time2 = linearOf weights "time_text_embed.timestep_embedder.linear_2",
+    blocks = blocksOf weights 0 config.layers,
+    normOut = linearOf weights "norm_out.linear",
+    projOut = linearOf weights "proj_out"
+  }
+
+freeAll : List Tensor -> () ! T.Torch
+freeAll Nil = ()
+freeAll (t :: rest) = let u = T.free t in freeAll rest
+
+-- Free every weight of a model `load`ed outside every scope.
+@pub
+free : Model -> () ! T.Torch
+free model = freeAll (V.toList (H.values model.weights))
+
+-- --- pieces ------------------------------------------------------------------
+
+linear : Linear -> Tensor -> Tensor ! T.Torch
+linear l x = T.linear l.w (Just l.b) x
+
+-- In float32, whatever `x` is in.
+f32 : Tensor -> Tensor ! T.Torch
+f32 x = T.cast T.Float32 x
+
+-- Layer norm over the last dimension, without scale or shift, eps 1e-6,
+-- computed in float32 like PyTorch's kernel.
+layerNorm : Dtype -> Tensor -> Tensor ! T.Torch
+layerNorm dtype x =
+  let last = T.ndim x - 1 in
+  let x32 = f32 x in
+  let centred = T.sub x32 (T.unsqueeze last (T.meanDim last x32)) in
+  let variance = T.unsqueeze last (T.meanDim last (T.mul centred centred)) in
+  T.cast dtype (T.mul centred (T.powScalar (0.0 - 0.5) (T.addScalar 0.000001 variance)))
+
+-- diffusers' RMSNorm, eps 1e-6: normalized in float32, rounded to the
+-- weight's dtype, then scaled.
+rmsNorm : Dtype -> Tensor -> Tensor -> Tensor ! T.Torch
+rmsNorm dtype weight x =
+  let last = T.ndim x - 1 in
+  let x32 = f32 x in
+  let meanSquare = T.unsqueeze last (T.meanDim last (T.mul x32 x32)) in
+  T.mul (T.cast dtype (T.mul x32 (T.powScalar (0.0 - 0.5) (T.addScalar 0.000001 meanSquare)))) weight
+
+-- GELU with the tanh approximation ("gelu-approximate" in diffusers), in
+-- float32: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))). The binding's
+-- `gelu` is the exact, erf form.
+geluTanh : Dtype -> Tensor -> Tensor ! T.Torch
+geluTanh dtype x =
+  let x32 = f32 x in
+  let inner = T.mulScalar 0.7978845608028654 (T.add x32 (T.mulScalar 0.044715 (T.mul x32 (T.mul x32 x32)))) in
+  T.cast dtype (T.mul (T.mulScalar 0.5 x32) (T.addScalar 1.0 (T.tanh inner)))
+
+-- `x` (batch, tokens, dim) scaled by 1 + scale and shifted, both (batch, dim).
+modulate : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+modulate shift scale x = Nn.modulate shift scale x
+
+gated : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+gated gate residual update = T.add residual (T.mul (T.unsqueeze 1 gate) update)
+
+-- --- the timestep ------------------------------------------------------------
+
+-- diffusers' `Timesteps(256, flip_sin_to_cos=True, downscale_freq_shift=0,
+-- scale=1000)`: frequencies f_i = exp(-ln(10000) i / 128) for i < 128
+-- (ln 10000 = 9.2103...), the angles 1000 t f_i, and [cos, sin], all in
+-- float32 whatever the model's dtype; only `t` itself is first rounded to it.
+-- (The copy of `get_timestep_embedding` in diffusers' transformer_qwenimage.py
+-- rounds the frequencies to the timestep's dtype, but `Timesteps` uses the one
+-- in embeddings.py, which does not: in bfloat16 that rounding would move the
+-- angles by up to 3 radians.)
+timeFeatures : Model -> Tensor -> Tensor ! T.Torch
+timeFeatures model t =
+  let exponent = T.mulScalar (1.0 / 128.0) (T.mulScalar (0.0 - 9.210340371976184) (f32 (T.to model.device (T.arange 0 128)))) in
+  let freqs = T.exp exponent in
+  let angles = T.mulScalar 1000.0 (T.mul (T.unsqueeze 1 (f32 t)) (T.unsqueeze 0 freqs)) in
+  T.cast model.dtype (T.cat 1 (T.cos angles :: T.sin angles :: Nil))
+
+-- The conditioning vector (batch, dim) of timesteps `t` (batch), already in
+-- the model's dtype.
+timeEmbedding : Model -> Tensor -> Tensor ! T.Torch
+timeEmbedding model t = linear model.time2 (T.silu (linear model.time1 (timeFeatures model t)))
+
+-- --- rotary positions --------------------------------------------------------
+
+-- The rotation tables of a run of tokens: cos and sin of their angles,
+-- (tokens, 1, headDim / 2), in float32.
+@pub
+record Table = { cos : Tensor, sin : Tensor }
+
+-- The tables of the image tokens and of the text tokens.
+@pub
+record Ropes = { image : Table, text : Table }
+
+-- Axis a turns pair i by position / theta^(2i / dims[a]): (1, dims / 2).
+inverse : Float -> Int -> Tensor ! T.Torch
+inverse theta dims =
+  T.fromFloats (1 :: dims / 2 :: Nil) (V.toList (V.map (\(i : Int) -> 1.0 / F.pow theta (toFloat (2 * i) / toFloat dims)) (V.range 0 (dims / 2))))
+
+frameOf : (Int, Int, Int) -> Int
+frameOf (f, r, c) = f
+
+rowOf : (Int, Int, Int) -> Int
+rowOf (f, r, c) = r
+
+columnOf : (Int, Int, Int) -> Int
+columnOf (f, r, c) = c
+
+data Axis = Frame | Row | Column
+
+pick : Axis -> (Int, Int, Int) -> Int
+pick Axis.Frame p = frameOf p
+pick Axis.Row p = rowOf p
+pick Axis.Column p = columnOf p
+
+-- One axis of each token's positions, as a (tokens, 1) column.
+positionColumn : Axis -> Vector (Int, Int, Int) -> Tensor ! T.Torch
+positionColumn axis positions =
+  T.fromFloats (V.length positions :: 1 :: Nil) (V.toList (V.map (\(p : (Int, Int, Int)) -> toFloat (pick axis p)) positions))
+
+-- Angles (tokens, headDim / 2) from each token's three positions.
+anglesOf : Config -> Vector (Int, Int, Int) -> Tensor ! T.Torch
+anglesOf config positions =
+  let axis = \(a : Int) -> V.getOr 0 config.axes a in
+  let f = T.mul (positionColumn Axis.Frame positions) (inverse config.theta (axis 0)) in
+  let r = T.mul (positionColumn Axis.Row positions) (inverse config.theta (axis 1)) in
+  let c = T.mul (positionColumn Axis.Column positions) (inverse config.theta (axis 2)) in
+  T.cat 1 (f :: r :: c :: Nil)
+
+-- Image k's positions: centred rows and columns, -(n - n/2) .. n/2 - 1, and
+-- its frames from k on.
+imageOf : Int -> (Int, Int, Int) -> Vector (Int, Int, Int)
+imageOf k (frames, height, width) =
+  V.concatMap
+    (\(f : Int) ->
+      V.concatMap
+        (\(r : Int) -> V.map (\(c : Int) -> (k + f, r - (height - height / 2), c - (width - width / 2))) (V.range 0 width))
+        (V.range 0 height))
+    (V.range 0 frames)
+
+imagesFrom : Int -> List (Int, Int, Int) -> Vector (Int, Int, Int)
+imagesFrom k Nil = V.empty
+imagesFrom k (shape :: rest) = V.append (imageOf k shape) (imagesFrom (k + 1) rest)
+
+-- Where the text starts: past the largest max(height/2, width/2).
+textStart : List (Int, Int, Int) -> Int
+textStart Nil = 0
+textStart ((f, height, width) :: rest) = max (max (height / 2) (width / 2)) (textStart rest)
+
+tables : Config -> Device -> Vector (Int, Int, Int) -> Table ! T.Torch
+tables config device positions =
+  let angles = T.unsqueeze 1 (anglesOf config positions) in
+  Table { cos = T.to device (T.cos angles), sin = T.to device (T.sin angles) }
+
+-- The rotation tables of the image tokens of `images`, a list of (frames,
+-- height, width) in patches whose tokens follow one another (the image
+-- being made, then, when editing, the source image), followed by
+-- `textLength` text tokens: cos and sin of each token's angles, (tokens, 1,
+-- headDim / 2) in float32, for the image tokens and for the text. Image k's
+-- frames are at frame positions k, k + 1, ..., as diffusers' `QwenEmbedRope`
+-- places them, so the source image of an edit is one frame on from the
+-- output; the text starts past the largest max(height/2, width/2). Compute
+-- once per shapes and text length, and pass to `forwardWith`.
+@pub
+@terminating
+ropeFor : Model -> List (Int, Int, Int) -> Int -> Ropes ! T.Torch
+ropeFor model images textLength =
+  if False then ropeFor model images textLength else
+  let image = imagesFrom 0 images in
+  let start = textStart images in
+  let text = V.map (\(j : Int) -> (start + j, start + j, start + j)) (V.range 0 textLength) in
+  Ropes { image = tables model.config model.device image, text = tables model.config model.device text }
+
+-- `ropeFor` one image of `imageShape` = (frames, height, width) patches.
+@pub
+rope : Model -> (Int, Int, Int) -> Int -> Ropes ! T.Torch
+rope model imageShape textLength = ropeFor model (imageShape :: Nil) textLength
+
+-- Turn `x` (batch, tokens, heads, headDim) by `table`: each consecutive pair
+-- (re, im) times cos + i sin, in float32. (Which values form a pair matters;
+-- where the turned pairs are put back does not, as long as queries and keys
+-- agree, since attention only takes their dot products. They go back where
+-- they came from, as in diffusers.)
+rotate : Dtype -> Table -> Tensor -> Tensor ! T.Torch
+rotate dtype table x =
+  let b = T.size x 0 in
+  let s = T.size x 1 in
+  let h = T.size x 2 in
+  let d = T.size x 3 in
+  let pairs = T.reshape (b :: s :: h :: d / 2 :: 2 :: Nil) (f32 x) in
+  let re = T.squeeze 4 (T.narrow 4 0 1 pairs) in
+  let im = T.squeeze 4 (T.narrow 4 1 1 pairs) in
+  let outRe = T.sub (T.mul re table.cos) (T.mul im table.sin) in
+  let outIm = T.add (T.mul re table.sin) (T.mul im table.cos) in
+  T.cast dtype (T.reshape (b :: s :: h :: d :: Nil) (T.stack 4 (outRe :: outIm :: Nil)))
+
+-- --- a block -----------------------------------------------------------------
+
+-- (batch, tokens, dim) as (batch, tokens, heads, headDim).
+heads : Config -> Tensor -> Tensor -> Tensor ! T.Torch
+heads config x t = T.reshape (T.size x 0 :: T.size x 1 :: config.heads :: config.headDim :: Nil) t
+
+-- One stream's queries, keys and values, (batch, tokens, heads, headDim),
+-- queries and keys normalized and turned.
+@terminating
+qkv : Model -> Stream -> Table -> Tensor -> (Tensor, Tensor, Tensor) ! T.Torch
+qkv model stream table x =
+  if False then qkv model stream table x else
+  let config = model.config in
+  let q = rotate model.dtype table (rmsNorm model.dtype stream.qNorm (heads config x (linear stream.q x))) in
+  let k = rotate model.dtype table (rmsNorm model.dtype stream.kNorm (heads config x (linear stream.k x))) in
+  (q, k, heads config x (linear stream.v x))
+
+-- (batch, tokens, heads, headDim) -> (batch, heads, tokens, headDim), text
+-- first.
+joint : Tensor -> Tensor -> Tensor ! T.Torch
+joint a b = T.transpose 1 2 (T.cat 1 (a :: b :: Nil))
+
+-- Joint attention over [text, image]; answers each stream's projected output.
+@terminating
+attention : Model -> Block -> Ropes -> Tensor -> Tensor -> (Tensor, Tensor) ! T.Torch
+attention model block ropes img txt =
+  if False then attention model block ropes img txt else
+  T.scope (\(u : ()) ->
+    case qkv model block.img ropes.image img of
+      (qi, ki, vi) -> case qkv model block.txt ropes.text txt of
+        (qt, kt, vt) ->
+          let out = T.attention False (joint qt qi) (joint kt ki) (joint vt vi) in
+          let batch = T.size img 0 in
+          let textLength = T.size txt 1 in
+          let flat = T.reshape (batch :: textLength + T.size img 1 :: Config.dim model.config :: Nil) (T.transpose 1 2 out) in
+          let imgOut = linear (Stream.out block.img) (T.narrow 1 textLength (T.size img 1) flat) in
+          let txtOut = linear (Stream.out block.txt) (T.narrow 1 0 textLength flat) in
+          (T.keep imgOut, T.keep txtOut))
+
+mlp : Model -> Stream -> Tensor -> Tensor ! T.Torch
+mlp model stream x = T.scope (\(u : ()) -> T.keep (linear stream.down (geluTanh model.dtype (linear stream.up x))))
+
+-- One dual-stream block: answers the new (image, text) streams.
+@terminating
+block : Model -> Tensor -> Ropes -> Block -> Tensor -> Tensor -> (Tensor, Tensor) ! T.Torch
+block model c ropes b img txt =
+  if False then block model c ropes b img txt else
+  -- SiLU then a linear to 6 dim: shift, scale, gate for attention, then for
+  -- the MLP.
+  let imgMod = linear (Stream.modulation b.img) c in
+  let txtMod = linear (Stream.modulation b.txt) c in
+  let dtype = model.dtype in
+  let attended = attention model b ropes
+        (modulate (Nn.chunk 6 0 imgMod) (Nn.chunk 6 1 imgMod) (layerNorm dtype img))
+        (modulate (Nn.chunk 6 0 txtMod) (Nn.chunk 6 1 txtMod) (layerNorm dtype txt))
+  in
+  let img1 = gated (Nn.chunk 6 2 imgMod) img (fst attended) in
+  let txt1 = gated (Nn.chunk 6 2 txtMod) txt (snd attended) in
+  let img2 = gated (Nn.chunk 6 5 imgMod) img1 (mlp model b.img (modulate (Nn.chunk 6 3 imgMod) (Nn.chunk 6 4 imgMod) (layerNorm dtype img1))) in
+  let txt2 = gated (Nn.chunk 6 5 txtMod) txt1 (mlp model b.txt (modulate (Nn.chunk 6 3 txtMod) (Nn.chunk 6 4 txtMod) (layerNorm dtype txt1))) in
+  (img2, txt2)
+
+-- --- the forward pass --------------------------------------------------------
+
+-- One block in a scope of its own; the streams of the block before are freed,
+-- as they are no longer needed.
+throughBlocks : Model -> Tensor -> Ropes -> List Block -> Tensor -> Tensor -> Tensor ! T.Torch
+throughBlocks model c ropes Nil img txt = img
+throughBlocks model c ropes (b :: rest) img txt =
+  let next = T.scope (\(u : ()) -> case block model c ropes b img txt of
+        (i, t) -> (T.keep i, T.keep t))
+  in
+  let u = T.free img in
+  let v = T.free txt in
+  throughBlocks model c ropes rest (fst next) (snd next)
+
+input : Model -> Tensor -> Tensor ! T.Torch
+input model x = T.cast model.dtype (T.to model.device x)
+
+-- The predicted velocity (batch, frames * height * width, patch^2 * 16) of
+-- packed latents (batch, frames * height * width, 64) at sigmas `timestep`
+-- (batch, in [0, 1]: what the pipeline passes, its scheduler timestep / 1000;
+-- the model scales by 1000 itself), given the text encoder's hidden states
+-- (batch, textLength, 3584), with the rotation tables `ropes` from `rope`.
+-- Inputs are moved to the model's device and dtype; the answer is in the
+-- model's dtype and belongs to the caller's scope.
+@pub
+@terminating
+forwardWith : Model -> Ropes -> Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+forwardWith model ropes latents textStates timestep =
+  if False then forwardWith model ropes latents textStates timestep else
+  T.noGrad (\(u : ()) -> T.scope (\(v : ()) ->
+    let dtype = model.dtype in
+    let img0 = linear model.imgIn (input model latents) in
+    let txt0 = linear model.txtIn (rmsNorm dtype model.txtNorm (input model textStates)) in
+    let temb = timeEmbedding model (input model timestep) in
+    let c = T.silu temb in
+    let img = throughBlocks model c ropes model.blocks img0 txt0 in
+    -- AdaLayerNormContinuous: scale first, then shift.
+    let m = linear model.normOut c in
+    let out = modulate (Nn.chunk 2 1 m) (Nn.chunk 2 0 m) (layerNorm dtype img) in
+    T.keep (linear model.projOut out)))
+
+textCheck : Tensor -> Int -> () ! T.Torch
+textCheck textStates textLength =
+  if T.size textStates 1 != textLength then
+    throw ("qwen dit: text of " ++ S.fromInt (T.size textStates 1) ++ " tokens, but textLength " ++ S.fromInt textLength ++ "; padding masks are not supported")
+  else ()
+
+-- `forwardWith` for an image of `imageShape` = (frames, height, width) in
+-- patches (frames 1 for an image) and `textLength` text tokens, which must be
+-- the text's whole length (no padding mask; see the header).
+@pub
+@terminating
+forward : Model -> Tensor -> Tensor -> Tensor -> (Int, Int, Int) -> Int -> Tensor ! T.Torch
+forward model latents textStates timestep imageShape textLength =
+  if False then forward model latents textStates timestep imageShape textLength else
+  case imageShape of
+    (frames, height, width) ->
+      if T.size latents 1 != frames * height * width then
+        throw ("qwen dit: " ++ S.fromInt (T.size latents 1) ++ " latent tokens for an image of " ++ S.fromInt frames ++ " x " ++ S.fromInt height ++ " x " ++ S.fromInt width ++ " patches")
+      else
+        let u = textCheck textStates textLength in
+        T.scope (\(v : ()) ->
+          let ropes = rope model imageShape textLength in
+          T.keep (forwardWith model ropes latents textStates timestep))
+
+tokensOf : List (Int, Int, Int) -> Int
+tokensOf Nil = 0
+tokensOf ((f, h, w) :: rest) = f * h * w + tokensOf rest
+
+-- `forwardWith` for image tokens made of the images `shapes` (see `ropeFor`),
+-- in order, and `textLength` text tokens (the text's whole length).
+@pub
+@terminating
+forwardImages : Model -> Tensor -> Tensor -> Tensor -> List (Int, Int, Int) -> Int -> Tensor ! T.Torch
+forwardImages model latents textStates timestep shapes textLength =
+  if False then forwardImages model latents textStates timestep shapes textLength else
+  let tokens = tokensOf shapes in
+  if T.size latents 1 != tokens then
+    throw ("qwen dit: " ++ S.fromInt (T.size latents 1) ++ " latent tokens for images of " ++ S.fromInt tokens ++ " patches")
+  else
+    let u = textCheck textStates textLength in
+    T.scope (\(v : ()) ->
+      let ropes = ropeFor model shapes textLength in
+      T.keep (forwardWith model ropes latents textStates timestep))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+use Std.Json as Json
+use Sys as Sys
+
+fixtures : String
+fixtures = "tests/fixtures/qwen_dit"
+
+li : List Int -> List Int
+li xs = xs
+
+largest : Tensor -> Float ! T.Torch
+largest t = L.foldl (\(m : Float) (x : Float) -> if x > m then x else m) 0.0 (T.toFloats (T.abs t))
+
+-- The fixture's model, loaded in `dtype`, on the fixture's inputs: answers
+-- the output's shape, and its largest error against `expected`, relative to
+-- the largest value expected.
+@terminating
+fixtureError : Dtype -> String -> (List Int, Dtype, Float) ! {Process, Fs, Console, Abort}
+fixtureError dtype expected =
+  if False then fixtureError dtype expected else
+  let case_ = J.load (fixtures ++ "/case.json") in
+  let shape = (1, J.int (J.field "height" case_), J.int (J.field "width" case_)) in
+  let textLength = J.int (J.field "text_length" case_) in
+  case toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(x : ()) ->
+      let model = load (fixtures ++ "/transformer") dtype T.Cpu in
+      let w = T.openWeights (fixtures ++ "/case.safetensors") in
+      let out = forward model (T.weight w "latents") (T.weight w "text") (T.weight w "timestep") shape textLength in
+      let want = T.weight w expected in
+      let c = T.closeWeights w in
+      let err = largest (T.sub (f32 out) want) in
+      let relative = err / largest want in
+      let p = putStrLn ("qwen dit, " ++ expected ++ ": max abs error " ++ J.floatText err ++ ", relative to max |expected| " ++ J.floatText relative) in
+      (T.shape out, T.dtype out, relative)))) of
+    Ok r -> r
+    Err why -> abort why
+
+@test
+matchesDiffusers : () -> () ! {Test, Process, Fs, Console, Abort}
+matchesDiffusers () =
+  let start = Sys.fromStart () in
+  case fixtureError T.Float32 "expected" of
+    (shape, dtype, err) -> assertEq (shape, dtype, err < 0.0001) (li #[2, 24, 64], T.Float32, True) "the velocity diffusers answers, to 1e-4 of its largest value"
+
+-- In bfloat16 both sides round at every step, so they agree less closely.
+-- This tiny random model amplifies rounding: diffusers' own bfloat16 answer
+-- is 16% of the largest value away from its float32 one, and moving each
+-- input by one bfloat16 step moves it by 0.9%. This port is 0.9% from it
+-- (two bfloat16 steps at the largest value), and held to 2%.
+@test
+matchesDiffusersInBfloat16 : () -> () ! {Test, Process, Fs, Console, Abort}
+matchesDiffusersInBfloat16 () =
+  let start = Sys.fromStart () in
+  case fixtureError T.BFloat16 "expected_bf16" of
+    (shape, dtype, err) -> assertEq (shape, dtype, err < 0.02) (li #[2, 24, 64], T.BFloat16, True) "the velocity diffusers answers in bfloat16, to 2% of its largest value"
+
+-- Edit mode: the output's 4 x 6 patches then a 6 x 8 source image.
+@test
+matchesDiffusersEditing : () -> () ! {Test, Process, Fs, Console, Abort}
+matchesDiffusersEditing () =
+  let start = Sys.fromStart () in
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(x : ()) ->
+        let model = load (fixtures ++ "/transformer") T.Float32 T.Cpu in
+        let w = T.openWeights (fixtures ++ "/edit_case.safetensors") in
+        let out = forwardImages model (T.weight w "latents") (T.weight w "text") (T.weight w "timestep") ((1, 4, 6) :: (1, 6, 8) :: Nil) 5 in
+        let want = T.weight w "expected" in
+        let c = T.closeWeights w in
+        let relative = T.item (T.amax (T.abs (T.sub out want))) / T.item (T.amax (T.abs want)) in
+        let p = putStrLn ("qwen dit, editing: max abs error relative to max |expected| " ++ J.floatText relative) in
+        (T.shape out, relative < 0.0001))))
+  in assertEq got (Ok (li #[2, 72, 64], True)) "diffusers' velocity for both images' tokens, to 1e-4 of its largest value"
+
+storedOf : List (String, Json) -> HashMap String () -> HashMap String ()
+storedOf Nil m = m
+storedOf ((n, j) :: rest) m = storedOf rest (H.insert n () m)
+
+@test
+realWeightNamesExist : () -> () ! {Test, Console, Fs, Abort}
+realWeightNamesExist () =
+  let dir = "/home/user/refs/qwen-image/transformer" in
+  if not (isDir dir) then putStrLn ("qwen dit: " ++ dir ++ " is absent; skipping the weight-name check")
+  else
+    let index = J.load (dir ++ "/diffusion_pytorch_model.safetensors.index.json") in
+    let stored = case Json.asObject (J.field "weight_map" index) of
+          Just entries -> storedOf (V.toList entries) H.empty
+          Nothing -> H.empty
+    in
+    let wanted = weightNames (configOf (Hub.config dir)) in
+    let missing = L.filter (\(n : String) -> not (H.member n stored)) wanted in
+    assertEq (missing, L.length wanted, H.size stored) (Nil, H.size stored, L.length wanted) "every weight read is stored, and every stored one read"
