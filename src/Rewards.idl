@@ -1,0 +1,479 @@
+-- Rewards: scores for an edited image that can be checked without a judge
+-- (docs/rl-editing.md, "Rewards"; docs/rl-plan.md, step 3).
+--
+-- Images are (B, 3, H, W) in [-1, 1]; masks are (B, 1, H, W) in [0, 1], 1 on
+-- the region the instruction is about. Every score is per image: a (B) tensor.
+--
+-- - Preservation: how little the image changed outside the mask, against the
+--   source (`maskedMse`, `maskedPsnr`; `latentMaskedMse` for latents).
+-- - Target match: against a known after-image, PSNR and SSIM over the whole
+--   image and inside the mask (`psnr`, `ssim`, `psnrInside`, `ssimInside`).
+-- - Validity: finite, in range, not constant (`validity`).
+-- - `score` folds them into one reward per image, keeping the parts for logs.
+--
+-- PSNR takes the [-1, 1] range's peak-to-peak of 2, so it equals PSNR on
+-- [0, 1]-scaled images with a data range of 1. An exact match would be
+-- infinite; the error is floored so that it is `psnrCap` (100 dB) instead.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Num.Float as F
+use Std.Tuple (fst, snd)
+use Std.Num.Nat as N
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Nn as Nn
+
+-- --- per-image reductions ----------------------------------------------------
+
+@pub
+flat : Tensor -> Tensor ! T.Torch
+flat x = T.reshape (T.size x 0 :: T.numel x / T.size x 0 :: Nil) x
+
+-- The sum of each image's elements: (B, ...) to (B).
+@pub
+perImageSum : Tensor -> Tensor ! T.Torch
+perImageSum x = T.sumDim 1 (flat x)
+
+@pub
+perImageMean : Tensor -> Tensor ! T.Torch
+perImageMean x = T.meanDim 1 (flat x)
+
+-- `x` (B) shaped to multiply images (B, c, h, w).
+@pub
+perImage : Tensor -> Tensor ! T.Torch
+perImage x = T.reshape (T.size x 0 :: 1 :: 1 :: 1 :: Nil) x
+
+-- --- comparisons, from clamp and eq ------------------------------------------
+--
+-- Exact stand-ins built from `clamp`, `eq` and `gather`, as the Meadow
+-- binding had no `lt`, `isfinite` or `where` when they were written; kept so
+-- that the scores are computed as they always were.
+
+huge : Float
+huge = 1000000000000000000000000000000.0
+
+asFloat : Tensor -> Tensor ! T.Torch
+asFloat b = T.cast T.Float32 b
+
+-- 1 where `x <= bound`, else 0 (and 0 where `x` is NaN).
+@pub
+atMost : Float -> Tensor -> Tensor ! T.Torch
+atMost bound x = asFloat (T.eq (T.clamp (0.0 - huge) bound x) x)
+
+-- 1 where `x >= bound`, else 0.
+atLeast : Float -> Tensor -> Tensor ! T.Torch
+atLeast bound x = asFloat (T.eq (T.clamp bound huge x) x)
+
+-- 1 where `x` is finite, else 0: `x - x` is 0 exactly when it is.
+finite : Tensor -> Tensor ! T.Torch
+finite x = asFloat (T.eq (T.sub x x) (T.zeros Nil))
+
+-- `x` with NaN replaced by `nan` and infinities held to +-1e30: every value
+-- finite, so scores of a broken image are numbers.
+@pub
+sanitize : Float -> Tensor -> Tensor ! T.Torch
+sanitize nan x =
+  let d = T.ndim x in
+  let held = T.clamp (0.0 - huge) huge x in
+  let isNumber = T.unsqueeze d (T.cast T.Int64 (T.eq x x)) in
+  let choices = T.stack d (T.to (T.device x) (T.full (T.shape x) nan) :: held :: Nil) in
+  T.squeeze d (T.gather d isNumber choices)
+
+-- --- PSNR ----------------------------------------------------------------------
+
+@pub
+psnrCap : Float
+psnrCap = 100.0
+
+-- The squared error whose PSNR is `psnrCap`, on the [-1, 1] range.
+mseFloor : Float
+mseFloor = 4.0 * F.pow 10.0 (0.0 - psnrCap / 10.0)
+
+-- PSNR in dB of a mean squared error on [-1, 1] images (peak-to-peak 2),
+-- held at most `psnrCap`.
+@pub
+psnrOfMse : Tensor -> Tensor ! T.Torch
+psnrOfMse mse = T.mulScalar (10.0 / F.ln 10.0) (T.sub (T.log (T.scalar 4.0)) (T.log (T.clamp mseFloor huge mse)))
+
+-- The mean of `(a - b)^2` weighted by `w` (B, 1, H, W), over every channel and
+-- the pixels `w` covers: sum(w (a - b)^2) / (C sum w). Where `w` is all 0 the
+-- answer is 0, as nothing was to be compared.
+@pub
+weightedMse : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+weightedMse w a b =
+  let d = T.sub a b in
+  let channels = toFloat (T.size a 1) in
+  let num = perImageSum (T.mul w (T.mul d d)) in
+  let den = T.clamp 0.000000000001 huge (T.mulScalar channels (perImageSum w)) in
+  T.div num den
+
+-- Mean squared error per image.
+@pub
+mse : Tensor -> Tensor -> Tensor ! T.Torch
+mse a b = perImageMean (T.mul (T.sub a b) (T.sub a b))
+
+-- PSNR per image, in dB, in [?, 100]: about 6 for opposite images, 100 for
+-- equal ones.
+@pub
+psnr : Tensor -> Tensor -> Tensor ! T.Torch
+psnr a b = psnrOfMse (mse a b)
+
+-- --- preservation --------------------------------------------------------------
+
+-- The complement of the mask: the weight of each pixel in preservation.
+@pub
+outside : Tensor -> Tensor ! T.Torch
+outside mask = T.addScalar 1.0 (T.neg mask)
+
+-- Mean squared change outside the mask, per image, in [0, 4]: weighted by
+-- `1 - mask` and normalized by that area. A mask over the whole image leaves
+-- nothing to preserve, and the answer is 0 (perfect, vacuously).
+@pub
+maskedMse : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+maskedMse source output mask = weightedMse (outside mask) output source
+
+-- `maskedMse` as PSNR, in dB, at most 100 (and 100 when the mask covers
+-- everything).
+@pub
+maskedPsnr : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+maskedPsnr source output mask = psnrOfMse (maskedMse source output mask)
+
+-- The fraction of each image outside the mask: how much preservation covers.
+@pub
+preservedArea : Tensor -> Tensor ! T.Torch
+preservedArea mask = perImageMean (outside mask)
+
+-- A pixel mask (B, 1, H, W) brought to a latent grid (h, w), conservatively: a
+-- latent cell counts as inside if any pixel it covers is (the max over each
+-- block when `h` divides `H`; nearest-neighbour otherwise).
+@pub
+maskToGrid : Int -> Int -> Tensor -> Tensor ! T.Torch
+maskToGrid h w mask =
+  let b = T.size mask 0 in
+  let hh = T.size mask 2 in
+  let ww = T.size mask 3 in
+  if hh == h and ww == w then mask
+  else if hh % h == 0 and ww % w == 0 then T.amaxDim 3 (T.amaxDim 5 (T.reshape (b :: 1 :: h :: hh / h :: w :: ww / w :: Nil) mask))
+  else T.interpolate T.Nearest h w mask
+
+-- Preservation on any tensors (B, C, h, w), such as VAE latents: the mean
+-- squared change outside `mask`, which is brought to (h, w) by `maskToGrid`
+-- when it is at pixel size. No range is assumed, so there is no PSNR.
+@pub
+latentMaskedMse : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+latentMaskedMse source output mask = weightedMse (outside (maskToGrid (T.size source 2) (T.size source 3) mask)) output source
+
+-- --- target match ----------------------------------------------------------------
+
+-- PSNR inside the mask: squared error weighted by the mask. An empty mask
+-- leaves nothing to compare, and the answer is 100.
+@pub
+psnrInside : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+psnrInside output target mask = psnrOfMse (weightedMse mask output target)
+
+-- SSIM after Wang et al. (2004): an 11 x 11 Gaussian window of sigma 1.5 on
+-- [0, 1]-scaled values, K1 = 0.01, K2 = 0.03, population covariances, over the
+-- window positions that fit inside the image. This is
+-- `skimage.metrics.structural_similarity(a, b, gaussian_weights=True,
+-- sigma=1.5, use_sample_covariance=False, data_range=1, channel_axis=0)`:
+-- skimage filters with reflected borders and then crops the 5 pixels they
+-- reach, which leaves exactly these positions. Images need at least 11 pixels
+-- a side.
+ssimRadius : Int
+ssimRadius = 5
+
+ssimSigma : Float
+ssimSigma = 1.5
+
+-- The normalized 1-D Gaussian of `radius` taps each side.
+gaussian1d : Int -> Float -> List Float
+gaussian1d radius sigma =
+  let raw = V.toList (V.map (\(i : Int) -> let x = toFloat (i - radius) in F.exp (0.0 - x * x / (2.0 * sigma * sigma))) (V.range 0 (2 * radius + 1))) in
+  let total = L.foldl (\(a : Float) (x : Float) -> a + x) 0.0 raw in
+  L.map (\(x : Float) -> x / total) raw
+
+-- The 2-D window as a depthwise convolution weight (channels, 1, k, k).
+@pub
+gaussianWindow : Int -> Int -> Float -> Device -> Tensor ! T.Torch
+gaussianWindow channels radius sigma device =
+  let g = gaussian1d radius sigma in
+  let k = L.length g in
+  let row = T.fromFloats (k :: Nil) g in
+  let window = T.mul (T.reshape (k :: 1 :: Nil) row) (T.reshape (1 :: k :: Nil) row) in
+  let one = T.reshape (1 :: k :: k :: Nil) window in
+  T.to device (T.reshape (channels :: 1 :: k :: k :: Nil) (T.cat 0 (L.map (\(i : Int) -> one) (V.toList (V.range 0 channels)))))
+
+-- Local Gaussian means of `x` (B, C, H, W), over valid positions.
+localMean : Tensor -> Tensor -> Tensor ! T.Torch
+localMean window x = T.conv2d window Nothing 1 0 (T.size x 1) x
+
+-- The SSIM at each valid window position: (B, C, H - 10, W - 10).
+@terminating
+ssimMap : Tensor -> Tensor -> Tensor ! T.Torch
+ssimMap a b =
+  if False then ssimMap a b else
+  let c = T.size a 1 in
+  let window = gaussianWindow (5 * c) ssimRadius ssimSigma (T.device a) in
+  let x = T.mulScalar 0.5 (T.addScalar 1.0 a) in
+  let y = T.mulScalar 0.5 (T.addScalar 1.0 b) in
+  -- The five filtered images in one depthwise convolution.
+  let means = localMean window (T.cat 1 (x :: y :: T.mul x x :: T.mul y y :: T.mul x y :: Nil)) in
+  let mx = T.narrow 1 0 c means in
+  let my = T.narrow 1 c c means in
+  let vx = T.sub (T.narrow 1 (2 * c) c means) (T.mul mx mx) in
+  let vy = T.sub (T.narrow 1 (3 * c) c means) (T.mul my my) in
+  let vxy = T.sub (T.narrow 1 (4 * c) c means) (T.mul mx my) in
+  let c1 = 0.01 * 0.01 in
+  let c2 = 0.03 * 0.03 in
+  let num = T.mul (T.addScalar c1 (T.mulScalar 2.0 (T.mul mx my))) (T.addScalar c2 (T.mulScalar 2.0 vxy)) in
+  let den = T.mul (T.addScalar c1 (T.add (T.mul mx mx) (T.mul my my))) (T.addScalar c2 (T.add vx vy)) in
+  T.div num den
+
+-- Mean SSIM per image, in [-1, 1], 1 for equal images: the mean over channels
+-- of each channel's mean, as skimage's `channel_axis` gives.
+@pub
+ssim : Tensor -> Tensor -> Tensor ! T.Torch
+ssim a b = perImageMean (ssimMap a b)
+
+-- SSIM inside the mask, per image, in [-1, 1]: the SSIM map averaged with
+-- weights that are the mask under the same Gaussian window, i.e. how much of
+-- each window lies in the mask. So a mask near the border, where no whole
+-- window sits, still counts through the windows that reach it. An empty mask
+-- leaves nothing to compare, and the answer is 1.
+@pub
+@terminating
+ssimInside : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+ssimInside a b mask =
+  if False then ssimInside a b mask else
+  let w = localMean (gaussianWindow 1 ssimRadius ssimSigma (T.device mask)) mask in
+  let map = ssimMap a b in
+  let channels = toFloat (T.size a 1) in
+  let miss = perImageSum (T.mul w (T.addScalar 1.0 (T.neg map))) in
+  let den = T.clamp 0.000000000001 huge (T.mulScalar channels (perImageSum w)) in
+  T.addScalar 1.0 (T.neg (T.div miss den))
+
+-- --- validity --------------------------------------------------------------------
+
+-- Whether each image is usable: all its values finite (`finite`, 0 or 1), the
+-- fraction of values outside [-1, 1] (`outOfRange`, in [0, 1], non-finite
+-- values counted as out of range), whether it is all one value to within
+-- 1e-4 (`constant`, 0 or 1), and `score` = finite * (1 - constant) *
+-- (1 - outOfRange), in [0, 1].
+@pub
+record Validity = { finite : Tensor, outOfRange : Tensor, constant : Tensor, score : Tensor }
+
+@pub
+@terminating
+validity : Tensor -> Validity ! T.Torch
+validity x =
+  if False then validity x else
+  let fin = T.addScalar 1.0 (T.neg (T.amaxDim 1 (T.addScalar 1.0 (T.neg (flat (finite x)))))) in
+  let clean = sanitize 2.0 x in
+  let inRange = T.mul (atMost 1.0 clean) (atLeast (0.0 - 1.0) clean) in
+  let out = T.addScalar 1.0 (T.neg (perImageMean inRange)) in
+  let spread = T.add (T.amaxDim 1 (flat clean)) (T.amaxDim 1 (T.neg (flat clean))) in
+  let constant = atMost 0.0001 spread in
+  Validity { finite = fin, outOfRange = out, constant = constant, score = T.mul fin (T.mul (T.addScalar 1.0 (T.neg constant)) (T.addScalar 1.0 (T.neg out))) }
+
+-- --- the combined reward -----------------------------------------------------------
+
+-- How the parts weigh in `score`. Each part is a score in [0, 1] first:
+-- PSNRs map linearly from `psnrLow` dB (0) to `psnrHigh` dB (1), clamped;
+-- SSIMs are clamped to [0, 1].
+@pub
+record Weights = {
+  -- PSNR outside the mask, against the source
+  preservation : Float,
+  -- PSNR and SSIM of the whole image, against the target
+  targetPsnr : Float, targetSsim : Float,
+  -- PSNR and SSIM inside the mask, against the target
+  insidePsnr : Float, insideSsim : Float,
+  -- subtracted, times the fraction of pixels out of range
+  outOfRangeWeight : Float,
+  -- the whole reward of a non-finite or constant image
+  invalid : Float,
+  psnrLow : Float, psnrHigh : Float
+}
+
+@pub
+defaultWeights : () -> Weights
+defaultWeights u = Weights {
+  preservation = 1.0, targetPsnr = 0.5, targetSsim = 0.5, insidePsnr = 0.5, insideSsim = 0.5,
+  outOfRangeWeight = 1.0, invalid = 0.0 - 1.0, psnrLow = 10.0, psnrHigh = 40.0
+}
+
+psnrScore : Weights -> Tensor -> Tensor ! T.Torch
+psnrScore weights db = Nn.clamp01 (T.mulScalar (1.0 / (weights.psnrHigh - weights.psnrLow)) (T.addScalar (0.0 - weights.psnrLow) db))
+
+-- A reward and its parts, every raw value by name.
+@pub
+record Scored = { reward : Tensor, parts : List (String, Tensor) }
+
+-- The weighted mean of part scores.
+weighted : Float -> List (Float, Tensor) -> Tensor -> Tensor ! T.Torch
+weighted total Nil acc = acc
+weighted total ((w, s) :: rest) acc = weighted total rest (T.add acc (T.mulScalar (w / total) s))
+
+-- The reward of each output (B, 3, H, W) for a task's `source`, `target` and
+-- `mask`:
+--
+--   reward = invalid                                    if not finite or constant
+--          = sum_i w_i s_i / sum_i w_i - outOfRange * f   otherwise
+--
+-- with s_i the part scores in [0, 1] and f the fraction of out-of-range
+-- pixels, so a valid reward is in [-outOfRange, 1]: 1 for the target itself.
+-- Scores are taken on the output with NaN at 0 and infinities held, so every
+-- reward is a number. Answers `reward` (B) and `parts`, every raw value
+-- (dB, SSIM, fractions) by name, for logging.
+@pub
+@terminating
+score : Weights -> Tensor -> Tensor -> Tensor -> Tensor -> Scored ! T.Torch
+score weights source target mask output =
+  if False then score weights source target mask output else
+  let v = validity output in
+  let x = T.clamp (0.0 - 4.0) 4.0 (sanitize 0.0 output) in
+  let preservation = maskedPsnr source x mask in
+  let targetPsnr = psnr x target in
+  let targetSsim = ssim x target in
+  let insidePsnr = psnrInside x target mask in
+  let insideSsim = ssimInside x target mask in
+  let parts =
+        (weights.preservation, psnrScore weights preservation) :: (weights.targetPsnr, psnrScore weights targetPsnr)
+          :: (weights.targetSsim, Nn.clamp01 targetSsim) :: (weights.insidePsnr, psnrScore weights insidePsnr)
+          :: (weights.insideSsim, Nn.clamp01 insideSsim) :: Nil
+  in
+  let total = L.foldl (\(a : Float) (ws : (Float, Tensor)) -> a + fst ws) 0.0 parts in
+  let mean = weighted total parts (T.zeros Nil) in
+  let valid = T.sub mean (T.mulScalar weights.outOfRangeWeight (Validity.outOfRange v)) in
+  let gate = T.mul (Validity.finite v) (T.addScalar 1.0 (T.neg (Validity.constant v))) in
+  let reward = T.add (T.mul gate valid) (T.mulScalar weights.invalid (T.addScalar 1.0 (T.neg gate))) in
+  Scored {
+    reward = reward,
+    parts =
+      ("reward", reward) :: ("preservation_psnr", preservation) :: ("target_psnr", targetPsnr) :: ("target_ssim", targetSsim)
+        :: ("inside_psnr", insidePsnr) :: ("inside_ssim", insideSsim) :: ("finite", Validity.finite v)
+        :: ("out_of_range", Validity.outOfRange v) :: ("constant", Validity.constant v) :: ("preserved_area", preservedArea mask) :: Nil
+  }
+
+-- The batch mean of every part, for a log line.
+@pub
+means : List (String, Tensor) -> List (String, Float) ! T.Torch
+means Nil = Nil
+means ((n, t) :: rest) = (n, T.item (T.mean t)) :: means rest
+
+-- --- tests -------------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+use Sys as Sys
+
+torch : {a : Type} -> ((u : ()) -> a ! T.Torch) -> Result String a ! Process
+torch body = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope body))
+
+li : List Int -> List Int
+li xs = xs
+
+lf : List Float -> List Float
+lf xs = xs
+
+-- The largest absolute difference between two tensors.
+gap : Tensor -> Tensor -> Float ! T.Torch
+gap a b = T.item (T.amax (T.abs (T.sub a b)))
+
+-- tools/parity/rewards.py: skimage's PSNR and SSIM, numpy's masked error.
+@test
+matchesSkimage : () -> () ! {Test, Process, Abort}
+matchesSkimage () =
+  let start = Sys.fromStart () in
+  let got = torch (\(u : ()) ->
+        let w = T.openWeights "tests/fixtures/rewards/case.safetensors" in
+        let a = T.weight w "a" in
+        let b = T.weight w "b" in
+        let m = T.weight w "mask" in
+        let gaps =
+              (gap (psnr a b) (T.weight w "psnr") < 0.0001) :: (gap (ssim a b) (T.weight w "ssim") < 0.0001)
+                :: (gap (maskedMse a b m) (T.weight w "masked_mse") < 0.000001) :: (gap (ssimInside a b m) (T.weight w "ssim_inside") < 0.0001)
+                -- Symmetric in its images.
+                :: (gap (ssim b a) (T.weight w "ssim") < 0.0001) :: Nil
+        in
+        let c = T.closeWeights w in
+        gaps)
+  in assertEq got (Ok (True :: True :: True :: True :: True :: Nil)) "PSNR, SSIM, masked MSE and masked SSIM within 1e-4"
+
+@test
+aTargetAgainstItselfIsPerfect : () -> () ! {Test, Process}
+aTargetAgainstItselfIsPerfect () =
+  let got = torch (\(u : ()) ->
+        let s = T.manualSeed 1 in
+        let x = T.clamp (0.0 - 1.0) 1.0 (T.randn (li #[2, 3, 16, 16])) in
+        let m = T.cat 0 (T.zeros (li #[1, 1, 16, 16]) :: T.ones (li #[1, 1, 16, 16]) :: Nil) in
+        let r = score (defaultWeights ()) x x m x in
+        (T.toFloats (psnr x x), gap (ssim x x) (T.ones (li #[2])) < 0.000001, gap (ssimInside x x m) (T.ones (li #[2])) < 0.000001,
+         T.toFloats (maskedPsnr x x m), gap (Scored.reward r) (T.ones (li #[2])) < 0.000001))
+  in assertEq got (Ok (lf #[100.0, 100.0], True, True, lf #[100.0, 100.0], True)) "100 dB, SSIM 1, reward 1"
+
+@test
+emptyAndFullMasksAreVacuous : () -> () ! {Test, Process}
+emptyAndFullMasksAreVacuous () =
+  let got = torch (\(u : ()) ->
+        let a = T.zeros (li #[1, 3, 16, 16]) in
+        let b = T.ones (li #[1, 3, 16, 16]) in
+        (T.toFloats (maskedMse a b (T.ones (li #[1, 1, 16, 16]))), T.toFloats (psnrInside a b (T.zeros (li #[1, 1, 16, 16]))),
+         T.toFloats (ssimInside a b (T.zeros (li #[1, 1, 16, 16]))), T.toFloats (maskedMse a b (T.zeros (li #[1, 1, 16, 16])))))
+  in assertEq got (Ok (lf #[0.0], lf #[100.0], lf #[1.0], lf #[1.0])) "nothing to compare is perfect"
+
+@test
+validityCatchesBrokenImages : () -> () ! {Test, Process}
+validityCatchesBrokenImages () =
+  let got = torch (\(u : ()) ->
+        let ok = T.mulScalar 0.5 (T.sin (T.reshape (li #[1, 3, 16, 16]) (T.cast T.Float32 (T.arange 0 768)))) in
+        let nan = T.div (T.zeros (li #[1, 3, 16, 16])) (T.zeros (li #[1, 3, 16, 16])) in
+        let infinite = T.div (T.ones (li #[1, 3, 16, 16])) (T.zeros (li #[1, 3, 16, 16])) in
+        -- A quarter of the values pushed out of range.
+        let over = T.add ok (T.mulScalar 3.0 (T.cat 3 (T.ones (li #[1, 3, 16, 4]) :: T.zeros (li #[1, 3, 16, 12]) :: Nil))) in
+        let flatImage = T.full (li #[1, 3, 16, 16]) 0.3 in
+        let all = T.cat 0 (ok :: nan :: infinite :: over :: flatImage :: Nil) in
+        let oks = T.cat 0 (ok :: ok :: ok :: ok :: ok :: Nil) in
+        let v = validity all in
+        let r = T.toFloats (Scored.reward (score (defaultWeights ()) oks oks (T.zeros (li #[5, 1, 16, 16])) all)) in
+        (T.toFloats (Validity.finite v), T.toFloats (Validity.outOfRange v), T.toFloats (Validity.constant v), T.toFloats (Validity.score v),
+         L.map (\(x : Float) -> x == x) r, L.take (N.fromInt 3) r))
+  in
+  assertEq got
+    (Ok (lf #[1.0, 0.0, 0.0, 1.0, 1.0], lf #[0.0, 1.0, 1.0, 0.25, 0.0], lf #[0.0, 1.0, 1.0, 0.0, 1.0], lf #[1.0, 0.0, 0.0, 0.75, 0.0], True :: True :: True :: True :: True :: Nil, lf #[1.0, 0.0 - 1.0, 0.0 - 1.0]))
+    "NaN and infinity are invalid, out-of-range values counted, a flat image caught; every reward a number"
+
+@test
+anEditOutsideTheMaskPreservesWorse : () -> () ! {Test, Process}
+anEditOutsideTheMaskPreservesWorse () =
+  let got = torch (\(u : ()) ->
+        let s = T.manualSeed 2 in
+        let source = T.mulScalar 0.5 (T.randn (li #[1, 3, 16, 16])) in
+        -- The mask is the left half; the right edit changes it, the wrong one the right half.
+        let left = T.cat 3 (T.ones (li #[1, 1, 16, 8]) :: T.zeros (li #[1, 1, 16, 8]) :: Nil) in
+        let right = T.addScalar 1.0 (T.neg left) in
+        let shift = T.mulScalar 0.4 (T.ones (li #[1, 3, 16, 16])) in
+        let target = T.add source (T.mul left shift) in
+        let wrong = T.add source (T.mul right shift) in
+        let w = defaultWeights () in
+        let good = score w source target left target in
+        let bad = score w source target left wrong in
+        (T.item (maskedPsnr source target left) > T.item (maskedPsnr source wrong left), T.item (maskedPsnr source target left),
+         T.item (Scored.reward good) > T.item (Scored.reward bad), T.item (psnrInside wrong target left) < 20.0))
+  in assertEq got (Ok (True, 100.0, True, True)) "the right edit keeps the outside; the wrong one is caught"
+
+@test
+latentMasksGrowToCoverTheirCells : () -> () ! {Test, Process}
+latentMasksGrowToCoverTheirCells () =
+  let got = torch (\(u : ()) ->
+        -- One pixel at (5, 2) of an 8 x 8 mask marks latent cell (1, 0) of 2 x 2.
+        let m = T.reshape (li #[1, 1, 8, 8]) (T.cat 0 (T.zeros (li #[42]) :: T.ones (li #[1]) :: T.zeros (li #[21]) :: Nil)) in
+        let a = T.zeros (li #[1, 4, 2, 2]) in
+        let b = T.ones (li #[1, 4, 2, 2]) in
+        (T.toFloats (maskToGrid 2 2 m), T.toFloats (latentMaskedMse a b m)))
+  in assertEq got (Ok (lf #[0.0, 0.0, 1.0, 0.0], lf #[1.0])) "the cell holding the pixel is inside; the rest changed by 1"

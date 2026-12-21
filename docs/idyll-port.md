@@ -145,6 +145,15 @@ MeadowTorch's is now.
 - README, ROADMAP and `docs/app.md`: Idyll in place of Meadow.
 - Remove `Meadow.toml` and every `.mw`.
 
+## Running the tests
+
+`idyll test` runs each test as a `meadow` process of its own, as many at
+once as the machine has CPUs. With libtorch loaded each takes 2-3 GB, so on
+a 16 GB machine run them two at a time, `taskset -c 0,1 idyll test`, or a
+module at a time, `idyll test Rewards`. Tests that read fixtures go back to
+the package root first (`Sys.fromStart`), since the driver runs them
+elsewhere.
+
 ## Known differences, until upstream fixes land
 
 - Idyll's `Std.Json` writes a float with six decimals (`4.000000`, and
