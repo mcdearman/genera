@@ -1,0 +1,50 @@
+-- Genera: generating images, and later 3D models and scenes, in Idyll.
+--
+-- The port from Meadow goes on module by module (docs/idyll-port.md). The
+-- commands here are the ones ported so far; the others still run through
+-- Meadow, `meadow run . -- <command> ...`, until IdyllTorch is out.
+--
+--   idyll run . -- tokens <tokenizer dir> <text>             Qwen2 token ids of a text
+
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.String as S
+use Std.Collections.List as L
+use Std.Time as Time
+use Bpe as Bpe
+
+usage : String
+usage = "usage: idyll run . -- tokens <tokenizer dir> <text>"
+
+-- The commands that still run through Meadow.
+onMeadow : List String
+onMeadow = #[
+  "collect", "train", "rl", "sample", "classes", "generate", "edit-tasks", "edit", "serve", "captions",
+  "tokenize", "latents", "train-t2i", "t2i", "t2i-params", "text-model", "text-check"
+]
+
+showIds : Vector Int -> String
+showIds ids = "[${S.join ", " (V.toList (V.map S.fromInt ids))}]"
+
+tokens : Vector String -> () ! {Console, Fs, Time, Abort}
+tokens args =
+  let loaded = Time.timed (\(u : ()) -> Bpe.load (V.getOr "" args 1)) in
+  case loaded of
+    (tok, loading) ->
+      let encoded = Time.timed (\(u : ()) -> Bpe.encode tok (V.getOr "" args 2)) in
+      case encoded of
+        (ids, encoding) ->
+          putStrLn "${showIds ids}\n(loaded in ${Time.formatNanos loading}, encoded in ${Time.formatNanos encoding})"
+
+command : Vector String -> () ! {Console, Fs, Time, Abort}
+command args =
+  let name = V.getOr "" args 0 in
+  if name == "tokens" then tokens args
+  else if L.any (\(c : String) -> c == name) onMeadow then
+    abort "`${name}` is not ported to Idyll yet: run it with `meadow run . -- ${name} ...` (docs/idyll-port.md)"
+  else putStrLn usage
+
+main : () -> () ! Eff
+main () =
+  handle command (V.fromList (args ())) with
+    abort why k -> let u = putStrLn ("failed: " ++ why) in exit 1

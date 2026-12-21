@@ -1,0 +1,105 @@
+-- Fields: reading values out of JSON parsed by `Std.Json`, aborting where the
+-- JSON is not what was expected, so that reading a known file does not have to
+-- match on a `Maybe` at every step. The `...Or` forms give a default for a
+-- field a config may leave out.
+
+use Std.Json as Json
+use Std.Json (Json)
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+
+@pub
+parse : String -> Json ! Abort
+parse src = case Json.parse src of
+  Ok json -> json
+  Err why -> abort "json: ${why}"
+
+-- Parse the file at `path`.
+@pub
+load : String -> Json ! {Fs, Abort}
+load path = case readToString path of
+  Ok src -> parse src
+  Err why -> abort "cannot read ${path}: ${why}"
+
+@pub
+expect : {a : Type} -> String -> Maybe a -> a ! Abort
+expect what found = case found of
+  Just x -> x
+  Nothing -> abort "json: expected ${what}"
+
+-- The value of `name` in an object.
+@pub
+field : String -> Json -> Json ! Abort
+field name json = expect "a field `${name}`" (Json.get name json)
+
+@pub
+has : String -> Json -> Bool
+has name json = case Json.get name json of
+  Just _ -> True
+  Nothing -> False
+
+@pub
+items : Json -> Vector Json ! Abort
+items json = expect "an array" (Json.asArray json)
+
+@pub
+text : Json -> String ! Abort
+text json = expect "a string" (Json.asString json)
+
+@pub
+int : Json -> Int ! Abort
+int json = expect "an integer" (Json.asInt json)
+
+-- A number of either kind.
+@pub
+float : Json -> Float ! Abort
+float json = expect "a number" (Json.asFloat json)
+
+@pub
+bool : Json -> Bool ! Abort
+bool json = expect "a boolean" (Json.asBool json)
+
+@pub
+ints : Json -> Vector Int ! Abort
+ints json = V.map int (items json)
+
+@pub
+texts : Json -> Vector String ! Abort
+texts json = V.map text (items json)
+
+@pub
+intOr : Int -> String -> Json -> Int ! Abort
+intOr fallback name json = case Json.get name json of
+  Just v -> int v
+  Nothing -> fallback
+
+@pub
+floatOr : Float -> String -> Json -> Float ! Abort
+floatOr fallback name json = case Json.get name json of
+  Just v -> float v
+  Nothing -> fallback
+
+@pub
+textOr : String -> String -> Json -> String ! Abort
+textOr fallback name json = case Json.get name json of
+  Just v -> text v
+  Nothing -> fallback
+
+@pub
+boolOr : Bool -> String -> Json -> Bool ! Abort
+boolOr fallback name json = case Json.get name json of
+  Just v -> bool v
+  Nothing -> fallback
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+
+@test
+valuesAreReadOrDefaulted : () -> () ! {Test, Abort}
+valuesAreReadOrDefaulted () =
+  let json = parse "{\"a\": [1, 2], \"b\": 2.5, \"c\": \"hi\", \"d\": true}" in
+  assertEq
+    (V.toList (ints (field "a" json)), float (field "b" json), textOr "x" "c" json, intOr 7 "z" json, boolOr False "d" json)
+    (#[1, 2], 2.5, "hi", 7, True)
+    "present fields are read and absent ones defaulted"

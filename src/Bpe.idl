@@ -1,0 +1,326 @@
+-- Bpe: Qwen2's byte-level BPE tokenizer, encoding only, as Qwen-Image's text
+-- encoder (Qwen2.5-VL) reads its prompts.
+--
+-- It reads a Hugging Face tokenizer directory: `vocab.json` (token -> id),
+-- `merges.txt` (the merges, best first) and `tokenizer_config.json` (the added
+-- tokens: `<|im_start|>`, `<|im_end|>` and the rest). Encoding a text is
+-- what `Qwen2TokenizerFast` does:
+--
+-- 1. **Added tokens** are cut out first, wherever they appear, and become
+--    their own ids; only the text between them goes on.
+-- 2. **Pre-tokenization** splits that text into pieces with Qwen2's regex
+--
+--      (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}
+--      | ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+--
+--    which Idyll has no engine for, so `pieceEnd` matches it by hand, one
+--    alternative after another as the regex engine tries them. Letters,
+--    numbers and white space are Unicode's (see `Unicode`).
+-- 3. **Byte-level BPE** turns each piece's UTF-8 bytes into ids: every byte
+--    starts as its own token, and the adjacent pair that merges.txt ranks best
+--    is merged, everywhere it occurs, until no pair has a merge.
+--
+-- The files write tokens in GPT-2's byte-to-unicode alphabet (a space is
+-- `Ġ`); here tokens are ids from the start: each byte's id is looked up once
+-- through that alphabet, and a merge is a pair of ids keyed to its rank and
+-- the id it makes. So no string is built while encoding.
+--
+-- Not done: the NFC normalization `Qwen2TokenizerFast` applies first. Text
+-- that is already NFC — ASCII, and the precomposed accented letters, CJK and
+-- emoji keyboards produce — is unchanged by it; a decomposed accent (`e` then
+-- U+0301) would tokenize differently here. Nor is the regex's case-folding of
+-- contractions beyond ASCII (`'ſ` for `'s`) followed.
+
+use Std.Json as Json
+use Std.String as S
+use Std.Bytes (stringToBytes)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Tuple (fst)
+use Std.Bool (not)
+use Fields as J
+use Unicode as U
+
+-- --- loading -----------------------------------------------------------------
+
+-- A tokenizer: token -> id, a merge's pair key -> (rank, merged id), each
+-- byte's id, and the added tokens with their ids.
+@pub
+record Tokenizer = {
+  vocab : HashMap String Int,
+  merges : HashMap Int (Int, Int),
+  byteIds : Vector Int,
+  added : Vector (String, Int)
+}
+
+-- GPT-2's alphabet: the printable bytes 33..126, 161..172 and 174..255 stand
+-- for themselves, and the others, in order, for code points 256, 257, ...
+byteAlphabet : Vector Int
+byteAlphabet =
+  let step : (Vector Int, Int) -> Int -> (Vector Int, Int)
+      step acc b = case acc of
+        (codes, extra) ->
+          if (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or (b >= 174 and b <= 255) then (V.pushBack codes b, extra)
+          else (V.pushBack codes (256 + extra), extra + 1)
+  in case V.foldl step (V.empty, 0) (V.range 0 256) of
+    (codes, _) -> codes
+
+-- A pair of ids as one key.
+pairKey : Int -> Int -> Int
+pairKey a b = a * 1048576 + b
+
+readText : String -> String ! {Fs, Abort}
+readText path = case readToString path of
+  Ok s -> s
+  Err why -> abort "bpe: cannot read ${path}: ${why}"
+
+idIn : HashMap String Int -> String -> Int ! Abort
+idIn vocab token = case H.lookup token vocab of
+  Just id -> id
+  Nothing -> abort "bpe: ${token} is in merges.txt but not in vocab.json"
+
+-- One line of merges.txt, added to the merges so far with the next rank.
+addMerge : HashMap String Int -> (HashMap Int (Int, Int), Int) -> String -> (HashMap Int (Int, Int), Int) ! Abort
+addMerge vocab acc line = case acc of
+  (m, rank) ->
+    if S.isEmpty line or S.startsWith "#version" line then (m, rank)
+    else case S.indexOf " " line of
+      Just at ->
+        let left = S.take line at in
+        let right = S.drop line (at + 1) in
+        (H.insert (pairKey (idIn vocab left) (idIn vocab right)) (rank, idIn vocab (left ++ right)) m, rank + 1)
+      Nothing -> abort "bpe: a merge with no space: ${line}"
+
+addedOf : Json.Json -> Vector (String, Int) ! Abort
+addedOf config = case Json.get "added_tokens_decoder" config of
+  Nothing -> V.empty
+  Just decoder -> case Json.asObject decoder of
+    Nothing -> abort "bpe: added_tokens_decoder is not an object"
+    Just entries ->
+      V.map
+        (\(entry : (String, Json.Json)) -> case entry of
+          (id, token) -> case S.toInt id of
+            Just n -> (J.text (J.field "content" token), n)
+            Nothing -> abort "bpe: added token id ${id} is not a number")
+        entries
+
+vocabOf : Json.Json -> String -> HashMap String Int ! Abort
+vocabOf json path = case Json.asObject json of
+  Just entries ->
+    V.foldl
+      (\(m : HashMap String Int) (entry : (String, Json.Json)) -> case entry of
+        (token, id) -> H.insert token (J.int id) m)
+      H.empty entries
+  Nothing -> abort "bpe: ${path} is not an object"
+
+-- The tokenizer in the Hugging Face tokenizer directory `dir`.
+@pub
+load : String -> Tokenizer ! {Fs, Abort}
+load dir =
+  let vocab = vocabOf (J.parse (readText "${dir}/vocab.json")) "${dir}/vocab.json" in
+  -- Folded over directly: a filter would copy its list at every line kept.
+  let merges = fst (L.foldl (addMerge vocab) (H.empty, 0) (S.lines (readText "${dir}/merges.txt"))) in
+  let added = addedOf (J.load "${dir}/tokenizer_config.json") in
+  Tokenizer {
+    vocab = vocab,
+    merges = merges,
+    byteIds = V.map (\(code : Int) -> idIn vocab (charsToString #[charFromCode code;])) byteAlphabet,
+    added = added
+  }
+
+-- The id of a token as vocab.json or the added tokens write it.
+@pub
+tokenId : Tokenizer -> String -> Int ! Abort
+tokenId tok token = case V.find (\(p : (String, Int)) -> case p of { (t, _) -> t == token }) tok.added of
+  Just (_, id) -> id
+  Nothing -> case H.lookup token tok.vocab of
+    Just id -> id
+    Nothing -> abort "bpe: no token ${token}"
+
+-- --- pre-tokenization --------------------------------------------------------
+
+isBreak : Int -> Bool
+isBreak c = c == 10 or c == 13
+
+-- Neither white space, a letter nor a number: `[^\s\p{L}\p{N}]`.
+isOther : Int -> Bool
+isOther c = not (U.isSpace c) and not (U.isLetter c) and not (U.isNumber c)
+
+lower : Int -> Int
+lower c = if c >= 65 and c <= 90 then c + 32 else c
+
+at : Array Int -> Int -> Int
+at cs i = arrayGetOr 0 cs i
+
+-- The first index from `i` whose code point is not `keep`.
+@terminating
+runEnd : (Int -> Bool) -> Array Int -> Int -> Int
+runEnd keep cs i = if i < arrayLen cs and keep (at cs i) then runEnd keep cs (i + 1) else i
+
+-- Where `'s`, `'t`, `'re`, `'ve`, `'m`, `'ll` or `'d`, in any case, starting at
+-- `i` ends.
+contraction : Array Int -> Int -> Maybe Int
+contraction cs i =
+  if at cs i != 39 then Nothing
+  else
+    let a = lower (at cs (i + 1)) in
+    let b = lower (at cs (i + 2)) in
+    if a == 115 or a == 116 or a == 109 or a == 100 then Just (i + 2)
+    else if (a == 114 and b == 101) or (a == 118 and b == 101) or (a == 108 and b == 108) then Just (i + 3)
+    else Nothing
+
+-- The end of the piece the regex matches at `i`, trying its alternatives in
+-- order; one always matches.
+pieceEnd : Array Int -> Int -> Int
+pieceEnd cs i =
+  let n = arrayLen cs in
+  let c = at cs i in
+  case contraction cs i of
+    Just e -> e
+    Nothing ->
+      -- [^\r\n\p{L}\p{N}]?\p{L}+
+      if U.isLetter c then runEnd U.isLetter cs (i + 1)
+      else if not (isBreak c) and not (U.isNumber c) and i + 1 < n and U.isLetter (at cs (i + 1)) then
+        runEnd U.isLetter cs (i + 2)
+      -- \p{N}
+      else if U.isNumber c then i + 1
+      else
+        -- ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        let start = if c == 32 then i + 1 else i in
+        if start < n and isOther (at cs start) then runEnd isBreak cs (runEnd isOther cs start)
+        else
+          -- Only white space is left at `i`.
+          let j = runEnd U.isSpace cs i in
+          -- \s*[\r\n]+ backs off to the last line break of the run, and takes it.
+          let lastBreak = V.foldl (\(found : Int) (k : Int) -> if isBreak (at cs k) then k else found) (0 - 1) (V.range i j) in
+          if lastBreak >= 0 then lastBreak + 1
+          -- \s+(?!\S): all of the run at the end of the text, or all but its
+          -- last character before something else; \s+ when that is nothing.
+          else if j == n then j
+          else if j - 1 > i then j - 1
+          else j
+
+-- The pieces from `i` on, each piece's end beyond its start.
+@terminating
+piecesFrom : Array Char -> Array Int -> Vector String -> Int -> Vector String
+piecesFrom chars cs acc i =
+  if i >= arrayLen cs then acc
+  else
+    let e = pieceEnd cs i in
+    piecesFrom chars cs (V.pushBack acc (charsToString (arraySlice chars i e))) e
+
+-- The pieces of a text.
+@pub
+pieces : String -> Vector String
+pieces text =
+  let chars = stringToChars text in
+  let cs = V.toArray (V.map charCode (V.fromArray chars)) in
+  piecesFrom chars cs V.empty 0
+
+-- --- byte-level BPE ----------------------------------------------------------
+
+-- The best-ranked mergeable pair in `ids`: (rank, left, right, merged).
+bestMerge : Tokenizer -> Vector Int -> Maybe (Int, Int, Int, Int)
+bestMerge tok ids =
+  let consider : Maybe (Int, Int, Int, Int) -> Int -> Maybe (Int, Int, Int, Int)
+      consider best k =
+        let a = V.getOr 0 ids k in
+        let b = V.getOr 0 ids (k + 1) in
+        case H.lookup (pairKey a b) tok.merges of
+          Just (rank, merged) -> case best of
+            Just (r, _, _, _) -> if rank < r then Just (rank, a, b, merged) else best
+            Nothing -> Just (rank, a, b, merged)
+          Nothing -> best
+  in V.foldl consider Nothing (V.range 0 (V.length ids - 1))
+
+@terminating
+mergeFrom : Int -> Int -> Int -> Vector Int -> Vector Int -> Int -> Vector Int
+mergeFrom a b merged ids out k =
+  let n = V.length ids in
+  if k >= n then out
+  else if k + 1 < n and V.getOr 0 ids k == a and V.getOr 0 ids (k + 1) == b then mergeFrom a b merged ids (V.pushBack out merged) (k + 2)
+  else mergeFrom a b merged ids (V.pushBack out (V.getOr 0 ids k)) (k + 1)
+
+-- `ids` with every `a b`, left to right, made `merged`.
+mergeAll : Int -> Int -> Int -> Vector Int -> Vector Int
+mergeAll a b merged ids = mergeFrom a b merged ids V.empty 0
+
+-- Each round merges a pair, so `ids` gets shorter.
+@terminating
+bpe : Tokenizer -> Vector Int -> Vector Int
+bpe tok ids = case bestMerge tok ids of
+  Just (_, a, b, merged) -> bpe tok (mergeAll a b merged ids)
+  Nothing -> ids
+
+-- The ids of one piece of text.
+encodePiece : Tokenizer -> String -> Vector Int
+encodePiece tok piece =
+  let bytes = stringToBytes piece in
+  bpe tok (V.map (\(b : UInt8) -> V.getOr 0 tok.byteIds (toInt b)) (V.fromArray bytes))
+
+-- The ids of a text with no added tokens in it.
+encodeOrdinary : Tokenizer -> String -> Vector Int
+encodeOrdinary tok text = V.concatMap (encodePiece tok) (pieces text)
+
+-- --- added tokens ------------------------------------------------------------
+
+-- The first added token in `text` at or after byte `from`, the longest of
+-- those starting there: (at, token, id).
+nextAdded : Tokenizer -> String -> Int -> Maybe (Int, String, Int)
+nextAdded tok text from =
+  let consider : Maybe (Int, String, Int) -> (String, Int) -> Maybe (Int, String, Int)
+      consider best entry = case entry of
+        (token, id) -> case S.indexOfFrom token text from of
+          Just found -> case best of
+            Just (b, t, _) ->
+              if found < b or (found == b and S.byteLength token > S.byteLength t) then Just (found, token, id) else best
+            Nothing -> Just (found, token, id)
+          Nothing -> best
+  in V.foldl consider Nothing tok.added
+
+-- Each round moves `from` past an added token, which is never empty.
+@terminating
+encodeFrom : Tokenizer -> String -> Vector Int -> Int -> Vector Int
+encodeFrom tok text acc from = case nextAdded tok text from of
+  Just (found, token, id) ->
+    encodeFrom tok text (V.pushBack (V.append acc (encodeOrdinary tok (S.slice text from found))) id) (found + S.byteLength token)
+  Nothing -> V.append acc (encodeOrdinary tok (S.drop text from))
+
+-- The ids of `text`, as `Qwen2TokenizerFast` encodes it: no BOS or EOS is
+-- added, as Qwen2's tokenizer adds none.
+@pub
+encode : Tokenizer -> String -> Vector Int
+encode tok text = encodeFrom tok text V.empty 0
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+
+refs : String
+refs = "/home/user/refs/qwen-image/tokenizer"
+
+@test
+piecesFollowTheRegex : () -> () ! Test
+piecesFollowTheRegex () =
+  let why = "words keep their leading space, digits split, runs of space give one to the next word" in
+  let u1 = assertEq (V.toList (pieces "Hello, world! It's 3:45pm.")) #["Hello", ",", " world", "!", " It", "'s", " ", "3", ":", "4", "5", "pm", "."] why in
+  let u2 = assertEq (V.toList (pieces "  a   b  \n\n c\r\n")) #[" ", " a", "  ", " b", "  \n\n", " c", "\r\n"] why in
+  let u3 = assertEq (V.toList (pieces "x\u00a0y 'sun THEY'RE")) #["x", "\u00a0y", " '", "sun", " THEY", "'RE"] why in
+  assertEq (V.toList (pieces "x  ")) #["x", "  "] why
+
+-- Expected ids are Qwen2TokenizerFast's on the real vocabulary, written by
+-- `tools/parity/qwen_text.py`. Skipped where the real tokenizer files are not.
+@test
+encodesAsQwen2TokenizerFast : () -> () ! {Test, Fs, Abort}
+encodesAsQwen2TokenizerFast () =
+  if not (exists "${refs}/vocab.json") then ()
+  else
+    let tok = load refs in
+    let fixture = J.load "tests/fixtures/qwen_text/tokens.json" in
+    let cases = J.items (J.field "prompts" fixture) in
+    let wrong = V.filter (\(c : Json.Json) -> V.toList (encode tok (J.text (J.field "text" c))) != V.toList (J.ints (J.field "ids" c))) cases in
+    let u = assertTrue (V.length cases > 10) "the fixture has its prompts" in
+    assertEq (V.toList (V.map (\(c : Json.Json) -> J.text (J.field "text" c)) wrong)) Nil "every prompt encodes to the reference's ids"
