@@ -176,15 +176,18 @@ elsewhere.
   - `train` on `configs/smoke-cpu.json` (CPU, libtorch 2.16): the same loss
     and gradient norm at every logged step, all 70 checkpoint tensors
     byte-identical, and the same pixels in the sample grid (the PNGs differ
-    only in ImageMagick's timestamps).
+    only in ImageMagick's timestamps);
+  - `edit-tasks data/trial <out> 40 5`: the same tasks (Idyll's `Std.Random`
+    draws what Meadow's did), byte-identical tensors, and the same pixels
+    in the contact sheet.
 
 ## Status
 
 | Done in Idyll | Tests |
 | --- | --- |
-| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server, Nn, Images, Hub, Data, Dit, Flow, Train | every Meadow test of these modules, and a few more |
-| Commands: `collect`, `serve`, `tokens`, `train`, `sample`, `classes` | |
+| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server, Nn, Images, Hub, Data, Dit, Flow, Train, Rewards, EditTasks | every Meadow test of these modules, and a few more |
+| Commands: `collect`, `serve`, `tokens`, `train`, `sample`, `classes`, `edit-tasks` | |
 
-Still in Meadow: Rewards, Grpo, EditTasks (`rl`, `edit-tasks`); Resample and
+Still in Meadow: Grpo (`rl`); Resample and
 the Qwen modules (`generate`, `edit`); Captions, TextEncoder, Latents,
 LatentDit, LatentFlow, TrainT2I (the text-to-image commands).

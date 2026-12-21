@@ -1,0 +1,523 @@
+-- EditTasks: synthetic image edits with exact answers, made from dataset
+-- photos, so every reward in `Rewards` has a ground truth (docs/rl-plan.md,
+-- step 3).
+--
+--   idyll run . -- edit-tasks <dataset dir> <out dir> <count> [seed]
+--
+-- A task is a source image, a short templated instruction, a mask (1 on the
+-- region the instruction is about) and the target image the edit should give.
+-- Five kinds, drawn evenly:
+--
+--   recolour  "make the top-left of the image bluer": inside a random box or
+--             ellipse, a channel pushed up (bluer, redder, greener) or every
+--             channel shifted (brighter, darker)
+--   paste     "put a dog in the bottom-right", "add a cat on the left of the image": another image, of another class,
+--             shrunk into a random box
+--   blur      "blur the centre of the image": a strong Gaussian blur inside a
+--             box or ellipse, standing in for removing what is there
+--   global    "make the image brighter", "reduce the contrast", "make the
+--             image black and white": the mask is the whole image
+--   identity  "change nothing": the mask is empty and the target the source
+--
+-- Everything is decided first, from the seed (`plan`), then made in torch
+-- (`realize`), so the same seed gives the same tasks: the draws are made in
+-- the order Meadow's version made them, from the same generator, so a seed
+-- gives the tasks it gave there. Targets are clamped to [-1, 1]; masks are
+-- exactly 0 or 1.
+--
+-- The command writes, into <out dir>:
+--   tasks.safetensors  sources, targets (N, 3, S, S) float32 in [-1, 1];
+--                      masks (N, 1, S, S); kinds (N), source_index (N),
+--                      other_index (N, -1 where none) as int64
+--   tasks.json         per task: kind, instruction, region, the edit's
+--                      parameters
+--   contact.png        the first 32 tasks as source | mask | target, four tasks
+--                      a row; contact.txt says which is which
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.String as S
+use Std.Num.Float as F
+use Std.Num.Nat as N
+use Std.Random (withSeed, between, nextFloat)
+use Std.Json as Js
+use Std.Json (Json)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Exn (Exn, throw)
+use Std.Tuple (fst, snd)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Nn as Nn
+use Data as Data
+use Data (Dataset, Info, DataClass)
+use Images as Images
+use Rewards as R
+use Safetensors as St
+
+@pub
+kinds : List String
+kinds = "recolour" :: "paste" :: "blur" :: "global" :: "identity" :: Nil
+
+@pub
+kindCode : String -> Int ! Exn String
+kindCode "recolour" = 0
+kindCode "paste" = 1
+kindCode "blur" = 2
+kindCode "global" = 3
+kindCode "identity" = 4
+kindCode kind = throw ("edit-tasks: unknown kind " ++ kind)
+
+-- --- drawing ---------------------------------------------------------------------
+
+uniform : Float -> Float -> Float ! Random
+uniform lo hi = lo + (hi - lo) * nextFloat ()
+
+pick : List String -> String ! Random
+pick xs = V.getOr "" (V.fromList xs) (between 0 (L.length xs))
+
+@pub
+record Box = { top : Int, left : Int, height : Int, width : Int }
+
+-- A box of a quarter to a half of the image a side, anywhere in it.
+drawBox : Int -> Box ! Random
+drawBox size =
+  let h = between (size / 4) (size / 2 + 1) in
+  let w = between (size / 4) (size / 2 + 1) in
+  let top = between 0 (size - h + 1) in
+  let left = between 0 (size - w + 1) in
+  Box { top = top, left = left, height = h, width = w }
+
+third : Int -> Int -> Int
+third size c = if 3 * c < size then 0 else if 3 * c < 2 * size then 1 else 2
+
+-- Where a box's centre is, in words: one of nine places.
+@pub
+regionOf : Int -> Box -> String
+regionOf size box =
+  let r = V.getOr "" (V.fromList ("top" :: "" :: "bottom" :: Nil)) (third size (box.top + box.height / 2)) in
+  let c = V.getOr "" (V.fromList ("left" :: "" :: "right" :: Nil)) (third size (box.left + box.width / 2)) in
+  if r == "" and c == "" then "centre"
+  else if r == "" then c
+  else if c == "" then r
+  else r ++ "-" ++ c
+
+-- A region as a place to put something: "on the left", "at the top", "in the
+-- top-left".
+placeOf : String -> String
+placeOf "left" = "on the left"
+placeOf "right" = "on the right"
+placeOf "top" = "at the top"
+placeOf "bottom" = "at the bottom"
+placeOf region = "in the " ++ region
+
+article : String -> String
+article word = if L.any (\(v : String) -> S.take word 1 == v) ("a" :: "e" :: "i" :: "o" :: "u" :: Nil) then "an " ++ word else "a " ++ word
+
+-- A task as decided: what is to be made, and the words for it.
+@pub
+record Task = {
+  kind : String, source : Int, other : Int, shape : String, box : Box,
+  variant : String, amount : Float, region : String, instruction : String
+}
+
+noBox : Box
+noBox = Box { top = 0, left = 0, height = 0, width = 0 }
+
+task : String -> Int -> Int -> String -> Box -> String -> Float -> String -> String -> Task
+task kind source other shape box variant amount region instruction =
+  Task { kind = kind, source = source, other = other, shape = shape, box = box, variant = variant, amount = amount, region = region, instruction = instruction }
+
+recolourTask : Int -> Int -> Task ! Random
+recolourTask size source =
+  let box = drawBox size in
+  let region = regionOf size box in
+  let variant = pick ("bluer" :: "redder" :: "greener" :: "brighter" :: "darker" :: Nil) in
+  let template = pick (("make the " ++ region ++ " of the image " ++ variant) :: ("the " ++ region ++ " of the image should be " ++ variant) :: Nil) in
+  let shape = pick ("box" :: "ellipse" :: Nil) in
+  let amount = uniform 0.3 0.6 in
+  task "recolour" source (0 - 1) shape box variant amount region template
+
+-- The first of `tries` whose class is not `own`.
+otherOf : Array Int -> Int -> List Int -> Maybe Int
+otherOf labels own Nil = Nothing
+otherOf labels own (i :: rest) = if arrayGetOr 0 labels i != own then Just i else otherOf labels own rest
+
+-- `n` draws from 0 .. count - 1, in order.
+draws : Int -> Int -> List Int ! Random
+draws n count = if n <= 0 then Nil else let i = between 0 count in i :: draws (n - 1) count
+
+pasteTask : Int -> Array Int -> Vector String -> Int -> Task ! Random
+pasteTask size labels captions source =
+  let count = arrayLen labels in
+  let box = drawBox size in
+  let region = regionOf size box in
+  let own = arrayGetOr 0 labels source in
+  -- Another image of another class: a few tries, then any other image.
+  let tries = draws 16 count in
+  let other = case otherOf labels own tries of
+        Just i -> i
+        Nothing -> (source + 1) % count
+  in
+  let caption = V.getOr "thing" captions (arrayGetOr 0 labels other) in
+  let template = pick (("put " ++ article caption ++ " " ++ placeOf region) :: ("add " ++ article caption ++ " " ++ placeOf region ++ " of the image") :: Nil) in
+  task "paste" source other "box" box caption 0.0 region template
+
+blurTask : Int -> Int -> Task ! Random
+blurTask size source =
+  let box = drawBox size in
+  let region = regionOf size box in
+  let template = pick (("blur the " ++ region ++ " of the image") :: ("make the " ++ region ++ " of the image blurry") :: Nil) in
+  let shape = pick ("box" :: "ellipse" :: Nil) in
+  let amount = uniform 3.0 5.0 in
+  task "blur" source (0 - 1) shape box "" amount region template
+
+globalInstruction : String -> String ! Random
+globalInstruction "brighter" = pick ("make the image brighter" :: "brighten the image" :: Nil)
+globalInstruction "darker" = pick ("make the image darker" :: "darken the image" :: Nil)
+globalInstruction "more contrast" = pick ("increase the contrast" :: "give the image more contrast" :: Nil)
+globalInstruction "less contrast" = pick ("reduce the contrast" :: "give the image less contrast" :: Nil)
+globalInstruction other = pick ("make the image black and white" :: "remove the colour" :: Nil)
+
+globalAmount : String -> Float ! Random
+globalAmount "brighter" = uniform 0.2 0.5
+globalAmount "darker" = uniform 0.2 0.5
+globalAmount "more contrast" = uniform 1.4 1.8
+globalAmount "less contrast" = uniform 0.4 0.7
+globalAmount other = 1.0
+
+globalTask : Int -> Task ! Random
+globalTask source =
+  let variant = pick ("brighter" :: "darker" :: "more contrast" :: "less contrast" :: "grayscale" :: Nil) in
+  let instruction = globalInstruction variant in
+  let amount = globalAmount variant in
+  task "global" source (0 - 1) "full" noBox variant amount "image" instruction
+
+-- One task, from images whose classes are `labels`.
+@terminating
+planOne : Int -> Array Int -> Vector String -> Task ! Random
+planOne size labels captions =
+  if False then planOne size labels captions else
+  let kind = pick kinds in
+  let source = between 0 (arrayLen labels) in
+  if kind == "recolour" then recolourTask size source
+  else if kind == "paste" then pasteTask size labels captions source
+  else if kind == "blur" then blurTask size source
+  else if kind == "global" then globalTask source
+  else task kind source (0 - 1) "none" noBox "" 0.0 "" (pick ("change nothing" :: "leave the image as it is" :: "keep the image the same" :: Nil))
+
+planMany : Int -> Int -> Array Int -> Vector String -> List Task ! Random
+planMany n size labels captions = if n <= 0 then Nil else let t = planOne size labels captions in t :: planMany (n - 1) size labels captions
+
+-- `count` tasks over a dataset of images labelled `labels`, `size` pixels a
+-- side, decided by `seed` alone.
+@pub
+plan : Int -> Int -> Int -> List Int -> List String -> List Task
+plan seed count size labels captions = withSeed seed (\(u : ()) -> planMany count size (arrayFromList labels) (V.fromList captions))
+
+-- --- making ----------------------------------------------------------------------
+
+-- `edited` where `mask` is 1 and `source` where it is 0.
+blend : Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+blend mask edited source = T.add source (T.mul mask (T.sub edited source))
+
+clampImage : Tensor -> Tensor ! T.Torch
+clampImage x = T.clamp (0.0 - 1.0) 1.0 x
+
+-- Coordinates along one axis, scaled so the box's span is -1 .. 1.
+axis : Int -> Int -> Int -> Tensor ! T.Torch
+axis size start length = T.mulScalar (2.0 / toFloat length) (T.addScalar (0.5 - toFloat start - toFloat length / 2.0) (T.cast T.Float32 (T.arange 0 size)))
+
+-- A (1, 1, size, size) mask of a box, or of the ellipse inside it (pixel
+-- centres within it), or of everything or nothing.
+@pub
+maskOf : Int -> String -> Box -> Tensor ! T.Torch
+maskOf size "box" box = T.pad T.Zeros box.left (size - box.left - box.width) box.top (size - box.top - box.height) (T.ones (1 :: 1 :: box.height :: box.width :: Nil))
+maskOf size "ellipse" box =
+  let ys = T.reshape (1 :: 1 :: size :: 1 :: Nil) (axis size box.top box.height) in
+  let xs = T.reshape (1 :: 1 :: 1 :: size :: Nil) (axis size box.left box.width) in
+  R.atMost 1.0 (T.add (T.mul ys ys) (T.mul xs xs))
+maskOf size "full" box = T.ones (1 :: 1 :: size :: size :: Nil)
+maskOf size other box = T.zeros (1 :: 1 :: size :: size :: Nil)
+
+-- Images blurred by a Gaussian of `sigma`, borders replicated.
+@pub
+gaussianBlur : Float -> Tensor -> Tensor ! T.Torch
+gaussianBlur sigma x =
+  let radius = F.ceil (3.0 * sigma) in
+  let c = T.size x 1 in
+  let window = R.gaussianWindow c radius sigma (T.device x) in
+  T.conv2d window Nothing 1 0 c (T.pad T.Replicate radius radius radius radius x)
+
+-- Each channel moved by `deltas`.
+shiftChannels : List Float -> Tensor -> Tensor ! T.Torch
+shiftChannels deltas x = T.add x (T.reshape (1 :: 3 :: 1 :: 1 :: Nil) (T.fromFloats (3 :: Nil) deltas))
+
+recolour : String -> Float -> Tensor -> Tensor ! T.Torch
+recolour variant a x =
+  let half = 0.0 - a / 2.0 in
+  if variant == "redder" then shiftChannels (a :: half :: half :: Nil) x
+  else if variant == "greener" then shiftChannels (half :: a :: half :: Nil) x
+  else if variant == "bluer" then shiftChannels (half :: half :: a :: Nil) x
+  else if variant == "brighter" then T.addScalar a x
+  else T.addScalar (0.0 - a) x
+
+globalEdit : String -> Float -> Tensor -> Tensor ! T.Torch
+globalEdit variant a x =
+  if variant == "brighter" then T.addScalar a x
+  else if variant == "darker" then T.addScalar (0.0 - a) x
+  else if variant == "grayscale" then
+    let luma = T.reshape (1 :: 1 :: T.size x 2 :: T.size x 3 :: Nil) (T.matmul (T.fromFloats (1 :: 3 :: Nil) (0.299 :: 0.587 :: 0.114 :: Nil)) (T.reshape (3 :: T.numel x / 3 :: Nil) x)) in
+    T.cat 1 (luma :: luma :: luma :: Nil)
+  else
+    -- Contrast about the image's mean.
+    let m = T.mean x in
+    T.add m (T.mulScalar a (T.sub x m))
+
+one : Tensor -> Int -> Tensor ! T.Torch
+one images i = T.indexSelect 0 (T.fromInts (1 :: Nil) (i :: Nil)) images
+
+-- A planned task made from `images` (N, 3, S, S): (source, mask, target),
+-- each with a batch of 1.
+@pub
+@terminating
+realize : Tensor -> Task -> (Tensor, Tensor, Tensor) ! T.Torch
+realize images t =
+  if False then realize images t else
+  let size = T.size images 2 in
+  let source = one images t.source in
+  let mask = maskOf size t.shape t.box in
+  let b = t.box in
+  let target =
+        if t.kind == "recolour" then blend mask (clampImage (recolour t.variant t.amount source)) source
+        else if t.kind == "paste" then
+          let patch = T.interpolate T.Bilinear b.height b.width (one images t.other) in
+          blend mask (clampImage (T.pad T.Zeros b.left (size - b.left - b.width) b.top (size - b.top - b.height) patch)) source
+        else if t.kind == "blur" then blend mask (gaussianBlur t.amount source) source
+        else if t.kind == "global" then clampImage (globalEdit t.variant t.amount source)
+        else source
+  in
+  (source, mask, target)
+
+-- Every planned task made, batched: sources, masks and targets on the CPU.
+@pub
+record Made = { sources : Tensor, masks : Tensor, targets : Tensor }
+
+madeAll : Tensor -> List Task -> List (Tensor, Tensor, Tensor) ! T.Torch
+madeAll images Nil = Nil
+madeAll images (t :: rest) =
+  let m = T.scope (\(u : ()) -> case realize images t of { (s, k, g) -> (T.keep s, T.keep k, T.keep g) }) in
+  m :: madeAll images rest
+
+@pub
+@terminating
+realizeAll : Tensor -> List Task -> Made ! T.Torch
+realizeAll images tasks =
+  if False then realizeAll images tasks else
+  T.scope (\(u : ()) ->
+    let made = madeAll images tasks in
+    Made {
+      sources = T.keep (T.cat 0 (L.map (\(x : (Tensor, Tensor, Tensor)) -> case x of { (s, _, _) -> s }) made)),
+      masks = T.keep (T.cat 0 (L.map (\(x : (Tensor, Tensor, Tensor)) -> case x of { (_, m, _) -> m }) made)),
+      targets = T.keep (T.cat 0 (L.map (\(x : (Tensor, Tensor, Tensor)) -> case x of { (_, _, g) -> g }) made))
+    })
+
+-- --- the command -------------------------------------------------------------------
+
+taskJson : Int -> Task -> Json
+taskJson index t = Js.jObject (V.fromList (
+  ("index", Js.jInt index) :: ("kind", Js.jString t.kind) :: ("instruction", Js.jString t.instruction)
+    :: ("region", Js.jString t.region) :: ("source_index", Js.jInt t.source) :: ("other_index", Js.jInt t.other)
+    :: ("shape", Js.jString t.shape)
+    :: ("box", Js.jArray (V.fromList (L.map Js.jInt (Box.top t.box :: Box.left t.box :: Box.height t.box :: Box.width t.box :: Nil))))
+    :: ("variant", Js.jString t.variant) :: ("amount", Js.Json.Float t.amount) :: Nil))
+
+tasksJson : Int -> List Task -> List Json
+tasksJson i Nil = Nil
+tasksJson i (t :: rest) = taskJson i t :: tasksJson (i + 1) rest
+
+-- How many tasks the contact sheet shows, and how many a row.
+sheetTasks : Int
+sheetTasks = 32
+
+sheetPerRow : Int
+sheetPerRow = 4
+
+-- Panel `i` of the contact sheet: source | mask | target, or blanks.
+panel : Made -> Int -> Int -> List Tensor ! T.Torch
+panel made n i =
+  let s = T.size (Made.sources made) 2 in
+  if i >= n then T.zeros (1 :: 3 :: s :: s :: Nil) :: T.zeros (1 :: 3 :: s :: s :: Nil) :: T.zeros (1 :: 3 :: s :: s :: Nil) :: Nil
+  else
+    let m = T.addScalar (0.0 - 1.0) (T.mulScalar 2.0 (T.narrow 0 i 1 (Made.masks made))) in
+    T.narrow 0 i 1 (Made.sources made) :: T.cat 1 (m :: m :: m :: Nil) :: T.narrow 0 i 1 (Made.targets made) :: Nil
+
+panels : Made -> Int -> Int -> Int -> List Tensor ! T.Torch
+panels made n i total = if i >= total then Nil else L.append (panel made n i) (panels made n (i + 1) total)
+
+-- The contact sheet: source | mask | target for the first tasks, four a row,
+-- blank panels filling the last row.
+@terminating
+contactSheet : String -> Made -> Int -> String ! {T.Torch, Fs, Time, Abort}
+contactSheet path made count =
+  if False then contactSheet path made count else
+  T.scope (\(u : ()) ->
+    let n = if count < sheetTasks then count else sheetTasks in
+    let rows = (n + sheetPerRow - 1) / sheetPerRow in
+    Images.savePng path (3 * sheetPerRow) (T.cat 0 (panels made n 0 (rows * sheetPerRow))))
+
+contactLines : Int -> List Task -> List String
+contactLines i Nil = Nil
+contactLines i (t :: rest) =
+  ("row " ++ S.fromInt (i / sheetPerRow + 1) ++ ", column " ++ S.fromInt (i % sheetPerRow + 1) ++ ": [" ++ t.kind ++ "] " ++ t.instruction)
+    :: contactLines (i + 1) rest
+
+tally : List Task -> String -> String
+tally tasks k = k ++ " " ++ S.fromInt (L.length (L.filter (\(t : Task) -> t.kind == k) tasks))
+
+codes : List Task -> List Int ! Exn String
+codes Nil = Nil
+codes (t :: rest) = kindCode (Task.kind t) :: codes rest
+
+-- Make and write the tasks.
+@terminating
+write : String -> String -> Int -> Int -> () ! {T.Torch, Console, Fs, Time, Abort}
+write dir out count seed =
+  if False then write dir out count seed else
+  let info = Data.describe dir in
+  let ds = Data.load dir (Info.imageSize info) T.Cpu in
+  let labels = T.toInts (Dataset.labels ds) in
+  let captions = V.toList (V.map (\(c : DataClass) -> DataClass.caption c) (Info.classes info)) in
+  let tasks = plan seed count (Info.imageSize info) labels captions in
+  let made = realizeAll (Data.floatImages (Dataset.images ds)) tasks in
+  let u = St.ok (createDirAll out) in
+  let named =
+        ("sources", Made.sources made) :: ("masks", Made.masks made) :: ("targets", Made.targets made)
+          :: ("kinds", T.fromInts (count :: Nil) (codes tasks))
+          :: ("source_index", T.fromInts (count :: Nil) (L.map (\(t : Task) -> Task.source t) tasks))
+          :: ("other_index", T.fromInts (count :: Nil) (L.map (\(t : Task) -> Task.other t) tasks)) :: Nil
+  in
+  let v = T.saveWeights (out ++ "/tasks.safetensors") named in
+  let json = Js.jObject (V.fromList (
+        ("dataset", Js.jString dir) :: ("seed", Js.jInt seed) :: ("count", Js.jInt count) :: ("image_size", Js.jInt (Info.imageSize info))
+          :: ("kinds", Js.jArray (V.fromList (L.map Js.jString kinds))) :: ("tasks", Js.jArray (V.fromList (tasksJson 0 tasks))) :: Nil))
+  in
+  let w = St.ok (writeString (out ++ "/tasks.json") (Js.renderIndented json)) in
+  let x = contactSheet (out ++ "/contact.png") made count in
+  let shown = if count < sheetTasks then count else sheetTasks in
+  let lines = contactLines 0 (L.take (N.fromInt shown) tasks) in
+  let y = St.ok (writeString (out ++ "/contact.txt") ("Each task is three panels: source | mask (white = region) | target.\n" ++ S.join "\n" lines ++ "\n")) in
+  putStrLn ("edit-tasks: " ++ S.fromInt count ++ " tasks (" ++ S.join ", " (L.map (tally tasks) kinds) ++ ") in " ++ out)
+
+-- The `edit-tasks` command.
+@pub
+command : List String -> () ! {Console, Process, Fs, Time, Abort, Exn String}
+command args =
+  let a = V.fromList args in
+  let dir = V.getOr "" a 0 in
+  let out = V.getOr "" a 1 in
+  let count = case S.toInt (V.getOr "" a 2) of { Just n -> n; Nothing -> 64 } in
+  let seed = case S.toInt (V.getOr "" a 3) of { Just n -> n; Nothing -> 0 } in
+  if dir == "" or out == "" then throw "usage: edit-tasks <dataset dir> <out dir> <count> [seed]"
+  else T.run (\(u : ()) -> T.scope (\(v : ()) -> write dir out count seed))
+
+-- --- tests -------------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+
+torch : {a : Type} -> ((u : ()) -> a ! T.Torch) -> Result String a ! Process
+torch body = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope body))
+
+li : List Int -> List Int
+li xs = xs
+
+-- Smooth stand-in photos: 6 images of 3 classes, 32 pixels a side.
+fakeImages : () -> Tensor ! T.Torch
+fakeImages u =
+  let s = T.manualSeed 3 in
+  T.clamp (0.0 - 1.0) 1.0 (gaussianBlur 2.0 (T.mulScalar 2.0 (T.randn (li #[6, 3, 32, 32]))))
+
+fakeLabels : List Int
+fakeLabels = 0 :: 0 :: 1 :: 1 :: 2 :: 2 :: Nil
+
+fakeCaptions : List String
+fakeCaptions = "dog" :: "apple" :: "car" :: Nil
+
+instructions : List Task -> List String
+instructions p = L.map (\(t : Task) -> Task.instruction t) p
+
+labelOf : Int -> Int
+labelOf i = V.getOr 0 (V.fromList fakeLabels) i
+
+@test
+plansAreDecidedByTheSeed : () -> () ! Test
+plansAreDecidedByTheSeed () =
+  let a = plan 7 40 32 fakeLabels fakeCaptions in
+  let b = plan 7 40 32 fakeLabels fakeCaptions in
+  let c = plan 8 40 32 fakeLabels fakeCaptions in
+  let everyKind = L.all (\(k : String) -> L.any (\(t : Task) -> Task.kind t == k) a) kinds in
+  let pastesOtherClass = L.all (\(t : Task) -> Task.kind t != "paste" or labelOf (Task.other t) != labelOf (Task.source t)) a in
+  assertEq
+    (instructions a == instructions b, instructions a == instructions c, everyKind, pastesOtherClass)
+    (True, False, True, True)
+    "the same seed, the same tasks; another seed, others; every kind; pastes from another class"
+
+-- Whether each task's change outside and inside its mask is as its kind says.
+rightly : List Task -> List Float -> List Float -> Bool
+rightly (t :: ts) (out :: outs) (inn :: inns) =
+  let ok = if Task.kind t == "identity" then out == 0.0 and inn == 0.0 else if Task.kind t == "global" then inn > 0.0 else out == 0.0 and inn > 0.0 in
+  ok and rightly ts outs inns
+rightly _ _ _ = True
+
+-- Every kind's target is exact: the identity target is the source, every
+-- target equals the source outside the mask, and the target scores perfectly
+-- against itself.
+@test
+targetsChangeOnlyInsideTheirMasks : () -> () ! {Test, Process}
+targetsChangeOnlyInsideTheirMasks () =
+  let got = torch (\(u : ()) ->
+        let images = fakeImages () in
+        let tasks = plan 1 40 32 fakeLabels fakeCaptions in
+        let made = realizeAll images tasks in
+        let outsideChange = T.toFloats (R.maskedMse (Made.sources made) (Made.targets made) (Made.masks made)) in
+        let insideChange = T.toFloats (R.weightedMse (Made.masks made) (Made.targets made) (Made.sources made)) in
+        let binary = T.item (T.amax (T.abs (T.mul (Made.masks made) (T.addScalar (0.0 - 1.0) (Made.masks made))))) in
+        let r = R.score (R.defaultWeights ()) (Made.sources made) (Made.targets made) (Made.masks made) (Made.targets made) in
+        (rightly tasks outsideChange insideChange, binary, T.item (T.amax (T.abs (Made.targets made))) <= 1.0,
+         T.item (T.amax (T.abs (T.addScalar (0.0 - 1.0) (R.Scored.reward r)))) < 0.000001))
+  in assertEq got (Ok (True, 0.0, True, True)) "edits stay inside their masks, masks are 0 or 1, targets in range and perfect"
+
+rewardsOf : String -> List Task -> List Float -> List Float
+rewardsOf k (t :: ts) (r :: rs) = if Task.kind t == k then r :: rewardsOf k ts rs else rewardsOf k ts rs
+rewardsOf k _ _ = Nil
+
+-- The identity task's source scores perfect preservation, and doing nothing on
+-- an edit task preserves perfectly but misses the target.
+@test
+doingNothingIsRightOnlyForIdentity : () -> () ! {Test, Process}
+doingNothingIsRightOnlyForIdentity () =
+  let got = torch (\(u : ()) ->
+        let images = fakeImages () in
+        let tasks = plan 1 40 32 fakeLabels fakeCaptions in
+        let made = realizeAll images tasks in
+        let nothing = R.score (R.defaultWeights ()) (Made.sources made) (Made.targets made) (Made.masks made) (Made.sources made) in
+        let rewards = T.toFloats (R.Scored.reward nothing) in
+        let pres = T.toFloats (R.maskedPsnr (Made.sources made) (Made.sources made) (Made.masks made)) in
+        (L.all (\(p : Float) -> p == 100.0) pres, L.all (\(x : Float) -> x > 0.999999) (rewardsOf "identity" tasks rewards),
+         L.all (\(x : Float) -> x < 0.99) (rewardsOf "recolour" tasks rewards)))
+  in assertEq got (Ok (True, True, True)) "identity's source is perfect; on a recolour, doing nothing is not"
+
+@test
+ellipsesAndBoxesHaveTheirArea : () -> () ! {Test, Process}
+ellipsesAndBoxesHaveTheirArea () =
+  let got = torch (\(u : ()) ->
+        let box = Box { top = 4, left = 8, height = 10, width = 6 } in
+        (T.item (T.sum (maskOf 32 "box" box)),
+         -- An ellipse fills about pi / 4 of its box.
+         F.abs (T.item (T.sum (maskOf 32 "ellipse" box)) / 60.0 - 0.785) < 0.1,
+         T.item (T.sum (T.narrow 2 0 4 (maskOf 32 "ellipse" box)))))
+  in assertEq got (Ok (60.0, True, 0.0)) "a 10 x 6 box, an ellipse inside it"
