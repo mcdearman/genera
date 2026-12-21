@@ -1,0 +1,506 @@
+-- Train: training a model on a collected dataset, from a JSON config.
+--
+--   idyll run . -- train configs/dit-s-64.json
+--
+-- A run lives in `runs/<name>/`: the config it was started with, one JSON
+-- line of metrics per `log_every` steps in `metrics.jsonl`, sample grids from
+-- the EMA weights in `samples/`, and `checkpoint.safetensors`, holding the
+-- weights (`model.*`) and their exponential moving average (`ema.*`), which
+-- is what samples are drawn from. Starting a run whose checkpoint exists
+-- resumes it from that step.
+--
+-- The recipe is the one diffusion transformers are trained with: AdamW at a
+-- constant rate after a linear warmup, gradient clipping, an EMA of the
+-- weights, horizontal flips, and a tenth of labels dropped for guidance.
+--
+-- `precision` (in `train`) is how the forward pass and loss run: "bf16",
+-- under autocast to bfloat16, the default on CUDA; "tf32", float32 with
+-- TensorFloat-32 matrix products; "fp32", strict float32, the default
+-- elsewhere. The weights, their gradients, the optimizer and the EMA are
+-- float32 whatever it says, and the loss is reduced in float32.
+--
+-- A resumed run starts AdamW's moments afresh, as it did in Meadow.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.Json as Json
+use Std.Json (Json)
+use Std.String as S
+use Std.Time as Time
+use Std.Num.Int (max)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Exn (Exn, throw)
+use Std.Tuple (fst, snd)
+use Torch as T
+use Torch (Tensor, Device, Dtype, Optimizer)
+use Fields as J
+use Nn as Nn
+use Dit as Dit
+use Dit (Model, Config)
+use Flow as Flow
+use Data as Data
+use Data (Dataset, Info, DataClass)
+use Images as Images
+use Safetensors as St
+
+@pub
+record Settings = {
+  batch : Int, steps : Int, lr : Float, warmup : Int, weightDecay : Float,
+  gradClip : Float, ema : Float, seed : Int, flip : Bool, logEvery : Int,
+  sampleEvery : Int, checkpointEvery : Int, sampleCount : Int, sampleColumns : Int,
+  precision : String
+}
+
+@pub
+settingsOf : Json -> Settings ! Abort
+settingsOf json = Settings {
+  batch = J.intOr 256 "batch" json,
+  steps = J.intOr 100000 "steps" json,
+  lr = J.floatOr 0.0001 "lr" json,
+  warmup = J.intOr 1000 "warmup" json,
+  weightDecay = J.floatOr 0.0 "weight_decay" json,
+  gradClip = J.floatOr 1.0 "grad_clip" json,
+  ema = J.floatOr 0.9999 "ema" json,
+  seed = J.intOr 0 "seed" json,
+  flip = J.boolOr True "flip" json,
+  logEvery = J.intOr 50 "log_every" json,
+  sampleEvery = J.intOr 2500 "sample_every" json,
+  checkpointEvery = J.intOr 5000 "checkpoint_every" json,
+  sampleCount = J.intOr 32 "sample_count" json,
+  sampleColumns = J.intOr 8 "sample_columns" json,
+  precision = J.textOr "auto" "precision" json
+}
+
+-- The precision a run computes in, "bf16", "tf32" or "fp32", from what its
+-- config asks ("auto" for the device's best) and its device.
+@pub
+precisionFor : String -> Device -> String ! Exn String
+precisionFor "bf16" device = "bf16"
+precisionFor "tf32" device = "tf32"
+precisionFor "fp32" device = "fp32"
+precisionFor "auto" device = if device == T.Cuda then "bf16" else "fp32"
+precisionFor other device = throw ("train: precision is bf16, tf32, fp32 or auto, not " ++ other)
+
+-- Run `body` (the forward pass and loss) in `precision` on `device`.
+@pub
+inPrecision : String -> Device -> (() -> Tensor ! T.Torch) -> Tensor ! T.Torch
+inPrecision precision device body = if precision == "bf16" then T.autocast device T.BFloat16 body else body ()
+
+@pub
+fmin : Float -> Float -> Float
+fmin a b = if a < b then a else b
+
+@pub
+fmax : Float -> Float -> Float
+fmax a b = if a > b then a else b
+
+-- The learning rate at step `i` (from 0): a linear warmup over the first
+-- `warmup` steps to `lr`, then `lr`.
+@pub
+learningRate : Settings -> Int -> Float
+learningRate settings i =
+  if settings.warmup > 0 then settings.lr * fmin 1.0 (toFloat (i + 1) / toFloat settings.warmup) else settings.lr
+
+-- The device a config names, or the best this machine has.
+@pub
+deviceOf : String -> Device ! T.Torch
+deviceOf "cpu" = T.Cpu
+deviceOf "cuda" = T.Cuda
+deviceOf "mps" = T.Mps
+deviceOf other = T.defaultDevice ()
+
+@pub
+deviceName : Device -> String
+deviceName d = if d == T.Cuda then "Cuda" else if d == T.Mps then "Mps" else "Cpu"
+
+-- A model config's class count, from the dataset's where the config leaves it
+-- out; one that names a count must agree with the dataset.
+@pub
+withClasses : Config -> Int -> Config ! Exn String
+withClasses c count =
+  if Config.classes c == 0 then
+    Config {
+      imageSize = Config.imageSize c, patch = Config.patch c, channels = Config.channels c, dim = Config.dim c,
+      depth = Config.depth c, heads = Config.heads c, hidden = Config.hidden c, classes = count,
+      frequencies = Config.frequencies c, ropeBase = Config.ropeBase c
+    }
+  else if Config.classes c != count then throw ("the model has " ++ S.fromInt (Config.classes c) ++ " classes and the dataset " ++ S.fromInt count)
+  else c
+
+@pub
+runDir : String -> String
+runDir name = "runs/" ++ name
+
+@pub
+checkpointPath : String -> String
+checkpointPath dir = dir ++ "/checkpoint.safetensors"
+
+-- --- checkpoints -------------------------------------------------------------
+
+prefixed : String -> List (String, Tensor) -> List (String, Tensor)
+prefixed prefix named = L.map (\(p : (String, Tensor)) -> (prefix ++ fst p, snd p)) named
+
+-- Written from C by the binding (`Safetensors.save`).
+@pub
+@terminating
+saveCheckpoint : String -> Int -> Model -> Model -> () ! {T.Torch, Fs, Time, Abort}
+saveCheckpoint dir step model ema =
+  if False then saveCheckpoint dir step model ema else
+  let named = L.append (prefixed "model." (Dit.parameters model)) (prefixed "ema." (Dit.parameters ema)) in
+  T.noGrad (\(u : ()) -> St.save (checkpointPath dir) (("step", S.fromInt step) :: ("format", "genera-dit-1") :: Nil) named)
+
+-- The step a checkpoint was taken at.
+@pub
+checkpointStep : String -> Int ! {Process, Fs, Time, Abort}
+checkpointStep path = case L.find (\(kv : (String, String)) -> fst kv == "step") (St.metadataOf path) of
+  Just (_, s) -> (case S.toInt s of { Just n -> n; Nothing -> 0 })
+  Nothing -> 0
+
+-- Each of `names` read from `w` under `prefix`, on `device`, kept past the
+-- scope it is read in; trainable ones require gradients.
+loaded : T.Weights -> String -> Bool -> Device -> List String -> HashMap String Tensor -> HashMap String Tensor ! T.Torch
+loaded w prefix trainable device Nil m = m
+loaded w prefix trainable device (name :: rest) m =
+  let t = T.scope (\(u : ()) ->
+        let x = T.to device (T.weight w (prefix ++ name)) in
+        T.keep (if trainable then T.requireGrad x else x))
+  in loaded w prefix trainable device rest (H.insert name t m)
+
+-- `model` with the weights saved under `prefix` in the checkpoint at `path`,
+-- on its device; trainable ones require gradients.
+@pub
+@terminating
+loadWeights : String -> String -> Bool -> Model -> Model ! T.Torch
+loadWeights path prefix trainable model =
+  if False then loadWeights path prefix trainable model else
+  let w = T.openWeights path in
+  let m = loaded w prefix trainable (Model.device model) (L.map fst (Dit.parameters model)) H.empty in
+  let c = T.closeWeights w in
+  Dit.rebuild model m
+
+-- --- sampling ----------------------------------------------------------------
+
+-- Classes spread evenly over all of them, `count` long.
+@pub
+spreadLabels : Int -> Int -> List Int
+spreadLabels classes count = V.toList (V.map (\(i : Int) -> (i * classes / count) % classes) (V.range 0 count))
+
+@pub
+@terminating
+sampleGrid : Flow.Settings -> Model -> List Int -> Int -> Int -> String -> String ! {T.Torch, Fs, Time, Abort}
+sampleGrid flow model labels columns seed path =
+  if False then sampleGrid flow model labels columns seed path else
+  T.scope (\(u : ()) ->
+    let s = T.manualSeed seed in
+    let images = Flow.sample flow model (T.to (Model.device model) (T.fromInts (L.length labels :: Nil) labels)) in
+    Images.savePng path columns images)
+
+-- --- the loop ----------------------------------------------------------------
+
+log : String -> List (String, Json) -> () ! {Console, Fs, Abort}
+log dir fields =
+  let line = Json.render (Json.jObject (V.fromList fields)) in
+  let u = putStrLn line in
+  St.ok (appendString (dir ++ "/metrics.jsonl") (line ++ "\n"))
+
+@pub
+padded : Int -> String
+padded n =
+  let s = S.fromInt n in
+  S.concatAll (L.map (\(i : Int) -> "0") (V.toList (V.range 0 (max 0 (7 - S.byteLength s))))) ++ s
+
+-- What a run keeps between steps: the losses and gradient norms since the
+-- last line of metrics, how many, and when that line was written.
+record Progress = { loss : Float, norm : Float, since : Int, began : Int }
+
+-- Everything a step needs.
+record Run = {
+  name : String, dir : String, settings : Settings, flow : Flow.Settings, precision : String,
+  device : Device, ds : Dataset, model : Model, ema : Model, params : List Tensor,
+  pairs : List (Tensor, Tensor), optimizer : Optimizer, sampleLabels : List Int
+}
+
+-- One optimizer step: the loss and the gradient norm.
+@terminating
+optimize : Run -> Int -> (Float, Float) ! T.Torch
+optimize run i =
+  if False then optimize run i else
+  let settings = Run.settings run in
+  T.scope (\(u : ()) ->
+    let b = Data.batch (Run.ds run) settings.batch settings.flip (Run.device run) in
+    let l = inPrecision (Run.precision run) (Run.device run) (\(v : ()) -> Flow.loss (Run.flow run) (Run.model run) (fst b) (snd b)) in
+    let z = T.zeroGrads (Run.optimizer run) in
+    let w = T.backward l in
+    let norm = if settings.gradClip > 0.0 then Nn.clipGradNorm settings.gradClip (Run.params run) else 0.0 in
+    let x = T.setLearningRate (Run.optimizer run) (learningRate settings i) in
+    let y = T.step (Run.optimizer run) in
+    let decay = fmin (Settings.ema settings) (toFloat (i + 1) / toFloat (i + 10)) in
+    let e = Nn.emaUpdate decay (Run.pairs run) in
+    (T.item l, norm))
+
+-- The metrics line, when one is due after step `done`.
+@terminating
+report : Run -> Int -> Float -> Progress -> Progress ! {Console, Fs, Time, Abort}
+report run done lr p =
+  if False then report run done lr p else
+  let settings = Run.settings run in
+  if done % settings.logEvery == 0 or done == settings.steps then
+    let t = now () in
+    let seconds = toFloat (t - Progress.began p) / 1000.0 in
+    let since = toFloat (Progress.since p) in
+    let u = log (Run.dir run) (
+          ("step", Json.jInt done)
+            :: ("loss", Json.Json.Float (Progress.loss p / since))
+            :: ("grad_norm", Json.Json.Float (Progress.norm p / since))
+            :: ("lr", Json.Json.Float lr)
+            :: ("images_per_sec", Json.Json.Float (toFloat (Progress.since p * settings.batch) / fmax 0.001 seconds))
+            :: Nil)
+    in Progress { loss = 0.0, norm = 0.0, since = 0, began = t }
+  else p
+
+-- Samples and a checkpoint, when they are due after step `done`.
+@terminating
+keep : Run -> Int -> () ! {T.Torch, Console, Fs, Time, Abort}
+keep run done =
+  if False then keep run done else
+  let settings = Run.settings run in
+  let u =
+        if done % settings.sampleEvery == 0 or done == settings.steps then
+          let path = sampleGrid (Run.flow run) (Run.ema run) (Run.sampleLabels run) settings.sampleColumns (settings.seed + 1) (Run.dir run ++ "/samples/step-" ++ padded done ++ ".png") in
+          putStrLn ("samples: " ++ path)
+        else ()
+  in
+  if done % settings.checkpointEvery == 0 or done == settings.steps then
+    let started = monotonic () in
+    let v = saveCheckpoint (Run.dir run) done (Run.model run) (Run.ema run) in
+    putStrLn ("checkpoint at step " ++ S.fromInt done ++ " (" ++ Time.formatNanos (monotonic () - started) ++ ")")
+  else ()
+
+-- Steps `i` up to the last.
+@terminating
+steps : Run -> Int -> Progress -> () ! {T.Torch, Console, Fs, Time, Abort}
+steps run i p =
+  if i >= Settings.steps (Run.settings run) then ()
+  else
+    let lf = optimize run i in
+    let done = i + 1 in
+    let p1 = Progress { loss = Progress.loss p + fst lf, norm = Progress.norm p + snd lf, since = Progress.since p + 1, began = Progress.began p } in
+    let p2 = report run done (learningRate (Run.settings run) i) p1 in
+    let u = keep run done in
+    steps run done p2
+
+-- The run's model and its EMA: from its checkpoint if it has one.
+@terminating
+models : String -> Config -> Device -> (Int, Model, Model) ! {T.Torch, Fs, Time, Abort}
+models dir modelConfig device =
+  if False then models dir modelConfig device else
+  let fresh = Dit.create modelConfig device in
+  if exists (checkpointPath dir) then
+    (checkpointStep (checkpointPath dir), loadWeights (checkpointPath dir) "model." True fresh, loadWeights (checkpointPath dir) "ema." False fresh)
+  else (0, fresh, Dit.copy fresh)
+
+emaPairs : List (String, Tensor) -> List (String, Tensor) -> List (Tensor, Tensor)
+emaPairs ema model = L.zipWith (\(a : (String, Tensor)) (b : (String, Tensor)) -> (snd a, snd b)) ema model
+
+-- Train the run a config describes, in a scope of the binding.
+@terminating
+trainIn : Json -> String -> String -> Settings -> Flow.Settings -> () ! {T.Torch, Console, Fs, Time, Abort}
+trainIn config name dir settings flow =
+  if False then trainIn config name dir settings flow else
+  let device = deviceOf (J.textOr "auto" "device" config) in
+  let dataDevice = deviceOf (J.textOr (J.textOr "auto" "device" config) "data_device" config) in
+  let s = T.manualSeed settings.seed in
+  let precision = precisionFor (Settings.precision settings) device in
+  -- TF32 matrix products on CUDA, for what runs outside autocast too
+  -- (sampling): several times FP32's speed on an A100.
+  let tf = if device == T.Cuda and precision != "fp32" then T.setFloat32MatmulPrecision "high" else () in
+  let dataDir = J.text (J.field "data" config) in
+  let modelConfig = withClasses (Dit.configOf (J.field "model" config)) (V.length (Info.classes (Data.describe dataDir))) in
+  let ds = Data.load dataDir (Config.imageSize modelConfig) dataDevice in
+  let start = models dir modelConfig device in
+  let resumed = exists (checkpointPath dir) in
+  let model = case start of { (_, m, _) -> m } in
+  let ema = case start of { (_, _, e) -> e } in
+  let first = case start of { (i, _, _) -> i } in
+  let params = L.map snd (Dit.parameters model) in
+  let optimizer = T.adamw settings.lr settings.weightDecay params in
+  let resuming = if resumed then ", resuming at step " ++ S.fromInt first else "" in
+  let u = putStrLn (S.concatAll (
+        name :: ": " :: S.fromInt (Dit.parameterCount model) :: " parameters on " :: deviceName device :: " in " :: precision
+          :: ", " :: S.fromInt (Dataset.count ds) :: " images at " :: S.fromInt (Config.imageSize modelConfig) :: "px, "
+          :: S.fromInt (V.length (Info.classes (Dataset.info ds))) :: " classes" :: resuming :: Nil))
+  in
+  let run = Run {
+        name = name, dir = dir, settings = settings, flow = flow, precision = precision, device = device, ds = ds,
+        model = model, ema = ema, params = params, pairs = emaPairs (Dit.parameters ema) (Dit.parameters model),
+        optimizer = optimizer, sampleLabels = spreadLabels (Config.classes modelConfig) settings.sampleCount
+      }
+  in
+  let v = steps run first (Progress { loss = 0.0, norm = 0.0, since = 0, began = now () }) in
+  let w = T.freeOptimizer optimizer in
+  putStrLn (name ++ ": trained to step " ++ S.fromInt settings.steps)
+
+flowOf : Json -> Flow.Settings ! Abort
+flowOf config = Flow.settingsOf (if J.has "flow" config then J.field "flow" config else J.parse "{}")
+
+-- The `train` command.
+@pub
+@terminating
+train : String -> () ! {Console, Process, Fs, Time, Abort, Exn String}
+train configPath =
+  if False then train configPath else
+  let config = J.load configPath in
+  let name = J.text (J.field "name" config) in
+  let dir = runDir name in
+  let settings = settingsOf (J.field "train" config) in
+  let flow = flowOf config in
+  let u = St.ok (createDirAll (dir ++ "/samples")) in
+  let v = St.ok (writeString (dir ++ "/config.json") (Json.renderIndented config)) in
+  T.run (\(w : ()) -> T.scope (\(x : ()) -> trainIn config name dir settings flow))
+
+-- The index of the class named `n` (by name or caption).
+classNamed : Info -> String -> Int ! Abort
+classNamed info n = case V.find (\(c : DataClass) -> DataClass.name c == n or DataClass.caption c == n) (Info.classes info) of
+  Just c -> DataClass.index c
+  Nothing -> abort ("no class named " ++ n ++ "; `idyll run . -- classes " ++ Info.dir info ++ "` lists them")
+
+-- Draw `count` images from a run's EMA weights, of the named classes (by name
+-- or caption), or spread over every class if none is named.
+@pub
+@terminating
+sample : String -> Int -> List String -> () ! {Console, Process, Fs, Time, Abort, Exn String}
+sample dir count names =
+  if False then sample dir count names else
+  let config = J.load (dir ++ "/config.json") in
+  let flow = flowOf config in
+  let info = Data.describe (J.text (J.field "data" config)) in
+  let modelConfig = withClasses (Dit.configOf (J.field "model" config)) (V.length (Info.classes info)) in
+  let wanted = V.fromList (L.map (classNamed info) names) in
+  let labels = if V.isEmpty wanted then spreadLabels (Config.classes modelConfig) count
+        else V.toList (V.map (\(i : Int) -> V.getOr 0 wanted (i % V.length wanted)) (V.range 0 count))
+  in
+  T.run (\(u : ()) -> T.scope (\(v : ()) ->
+    let device = deviceOf (J.textOr "auto" "device" config) in
+    let ema = loadWeights (checkpointPath dir) "ema." False (Dit.create modelConfig device) in
+    let path = dir ++ "/samples/sample-" ++ S.fromInt (now ()) ++ ".png" in
+    let columns = if count % 8 == 0 then 8 else if count % 4 == 0 then 4 else 1 in
+    putStrLn (sampleGrid flow ema labels columns (now ()) path)))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Std.Exn (toResult)
+use Std.Num.Float as F
+use Sys as Sys
+
+li : List Int -> List Int
+li xs = xs
+
+lf : List Float -> List Float
+lf xs = xs
+
+@test
+theLearningRateWarmsUpLinearly : () -> () ! {Test, Abort}
+theLearningRateWarmsUpLinearly () =
+  let settings = settingsOf (J.parse "{\"lr\": 0.001, \"warmup\": 4}") in
+  let none = settingsOf (J.parse "{\"lr\": 0.001, \"warmup\": 0}") in
+  let rates = L.map (learningRate settings) (li #[0, 1, 2, 3, 4, 100]) in
+  let u = assertEq (rates, learningRate none 0) (lf #[0.00025, 0.0005, 0.00075, 0.001, 0.001, 0.001], 0.001) "a quarter, a half, three quarters, then the rate" in
+  assertEq (toResult (\(v : ()) -> (precisionFor "auto" T.Cpu, precisionFor "auto" T.Cuda))) (Ok ("fp32", "bf16")) "fp32 on the CPU, bf16 on CUDA"
+
+-- One SGD step at `lr`: where the weight is after it.
+stepAt : Optimizer -> Tensor -> Float -> Float ! T.Torch
+stepAt o w lr =
+  let a = T.zeroGrads o in
+  let b = T.backward (T.sum w) in
+  let c = T.setLearningRate o lr in
+  let d = T.step o in
+  T.item w
+
+@test
+theOptimizerStepsAtTheRateSet : () -> () ! {Test, Process, Abort}
+theOptimizerStepsAtTheRateSet () =
+  -- SGD moves a weight by the rate times its gradient: 1 at first, then a
+  -- tenth of that after the rate is set to a tenth.
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(x : ()) ->
+        let w = T.requireGrad (T.zeros (li #[1])) in
+        let o = T.sgd 1.0 (w :: Nil) in
+        let a = stepAt o w (learningRate (settingsOf (J.parse "{\"lr\": 1.0, \"warmup\": 2}")) 0) in
+        let b = stepAt o w (learningRate (settingsOf (J.parse "{\"lr\": 1.0, \"warmup\": 2}")) 5) in
+        let f = T.freeOptimizer o in
+        (a, b))))
+  in assertEq got (Ok (0.0 - 0.5, 0.0 - 1.5)) "half a step in warmup, then a whole one"
+
+nudge : Float -> Bool -> List (String, Tensor) -> () ! T.Torch
+nudge by random Nil = ()
+nudge by random ((_, p) :: rest) =
+  let u = T.addInPlace by (if random then T.randn (T.shape p) else T.ones (T.shape p)) p in
+  nudge by random rest
+
+same : List (String, Tensor) -> List (String, Tensor) -> Bool ! T.Torch
+same Nil Nil = True
+same ((_, x) :: xs) ((_, y) :: ys) = T.allclose 0.0 x y and same xs ys
+same _ _ = False
+
+tinyConfig : () -> Config ! {Abort, Exn String}
+tinyConfig u = Dit.configOf (J.parse "{\"image_size\": 8, \"patch\": 4, \"dim\": 32, \"depth\": 2, \"heads\": 2, \"classes\": 3}")
+
+@test
+aCheckpointIsReadBackAsItWasSaved : () -> () ! {Test, Process, Fs, Time, Abort}
+aCheckpointIsReadBackAsItWasSaved () =
+  let start = Sys.fromStart () in
+  let dir = "target/test-train-checkpoint" in
+  let u = createDirAll dir in
+  let path = checkpointPath dir in
+  let got = toResult (\(v : ()) -> T.run (\(w : ()) -> T.scope (\(x : ()) ->
+        let config = tinyConfig () in
+        let model = Dit.create config T.Cpu in
+        let a = nudge 0.1 True (Dit.parameters model) in
+        let ema = Dit.copy model in
+        let b = nudge 1.0 False (Dit.parameters ema) in
+        let c = saveCheckpoint dir 1234 model ema in
+        let fresh = Dit.create config T.Cpu in
+        let loadedModel = loadWeights path "model." True fresh in
+        let loadedEma = loadWeights path "ema." False fresh in
+        let file = T.openWeights path in
+        let names = T.weightNames file in
+        let d = T.closeWeights file in
+        let first = case names of { (n :: _) -> n; Nil -> "" } in
+        (same (Dit.parameters model) (Dit.parameters loadedModel), same (Dit.parameters ema) (Dit.parameters loadedEma),
+         T.requiresGrad (Model.outW loadedModel), T.requiresGrad (Model.outW loadedEma),
+         L.length names == 2 * L.length (Dit.parameters model), first))))
+  in
+  let u1 = assertEq got (Ok (True, True, True, False, True, "model.patch.weight")) "both sets of weights, read back" in
+  let u2 = assertEq (checkpointStep path, St.metadataOf path) (1234, ("step", "1234") :: ("format", "genera-dit-1") :: Nil) "the step and the metadata" in
+  assertEq (exists (path ++ ".weights") or exists (path ++ ".partial") or exists (path ++ ".head")) False "no leftover files"
+
+-- Waves, the same every time: not drawn from libtorch's generator, which
+-- tests running beside this one share.
+wave : Float -> Tensor ! T.Torch
+wave phase = T.sin (T.addScalar phase (T.mulScalar 0.37 (T.reshape (li #[4, 3, 8, 8]) (T.cast T.Float32 (T.arange 0 768)))))
+
+@test
+inBf16TheLossAndGradientsAreFloat32 : () -> () ! {Test, Process, Abort}
+inBf16TheLossAndGradientsAreFloat32 () =
+  -- The same noisy images, times and classes in both precisions: the loss is
+  -- reduced in float32 either way and the two agree to bfloat16's precision;
+  -- the weights' gradients are float32.
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(x : ()) ->
+        let model = Dit.create (tinyConfig ()) T.Cpu in
+        let a = nudge 0.05 True (Dit.parameters model) in
+        let flow = Flow.settingsOf (J.parse "{}") in
+        let z = wave 0.0 in
+        let target = wave 1.0 in
+        let t = T.fromFloats (li #[4]) (lf #[0.1, 0.4, 0.7, 0.9]) in
+        let labels = T.fromInts (li #[4]) (li #[0, 1, 2, 3]) in
+        let full = inPrecision "fp32" T.Cpu (\(y : ()) -> T.mseLoss (Flow.velocity flow model z t labels) target) in
+        let half = inPrecision "bf16" T.Cpu (\(y : ()) -> T.mseLoss (Flow.velocity flow model z t labels) target) in
+        let b = T.backward half in
+        let gradIs32 = case T.grad (Model.outW model) of { Just g -> T.dtype g == T.Float32; Nothing -> False } in
+        (T.dtype half == T.Float32, F.abs (T.item half - T.item full) / T.item full < 0.02, gradIs32))))
+  in assertEq got (Ok (True, True, True)) "a float32 loss near fp32's, float32 gradients"

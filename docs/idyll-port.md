@@ -159,7 +159,23 @@ MeadowTorch's is now.
 - Every Meadow `@test` has an Idyll test of the same name and cases.
 - The Python parity scripts under `tools/parity/` compare files that Genera
   writes, so they apply unchanged to the Idyll build.
-- For the commands that don't need Torch, the Idyll and Meadow builds are run
-  on the same inputs and their outputs compared byte for byte: `tokens` on
-  the tokenizer fixtures, and `collect` on `configs/collect-trial.json`
-  (`dataset.json` and the shards).
+- The Idyll and Meadow builds are run on the same inputs and their outputs
+  compared byte for byte. So far:
+  - `tokens` on the tokenizer fixtures: the same ids;
+  - `collect` on `configs/collect-trial.json`: the same `dataset.json`,
+    shards and metadata files;
+  - `train` on `configs/smoke-cpu.json` (CPU, libtorch 2.16): the same loss
+    and gradient norm at every logged step, all 70 checkpoint tensors
+    byte-identical, and the same pixels in the sample grid (the PNGs differ
+    only in ImageMagick's timestamps).
+
+## Status
+
+| Done in Idyll | Tests |
+| --- | --- |
+| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server, Nn, Images, Hub, Data, Dit, Flow, Train | every Meadow test of these modules, and a few more |
+| Commands: `collect`, `serve`, `tokens`, `train`, `sample`, `classes` | |
+
+Still in Meadow: Rewards, Grpo, EditTasks (`rl`, `edit-tasks`); Resample and
+the Qwen modules (`generate`, `edit`); Captions, TextEncoder, Latents,
+LatentDit, LatentFlow, TrainT2I (the text-to-image commands).

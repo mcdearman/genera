@@ -5,6 +5,9 @@
 -- Meadow, `meadow run . -- <command> ...`, until IdyllTorch is out.
 --
 --   idyll run . -- collect configs/collect-openimages.json   build the photo dataset
+--   idyll run . -- train configs/dit-s-64.json               train, or resume
+--   idyll run . -- sample <run dir> <count> [class...]       images from a trained run
+--   idyll run . -- classes <dataset dir>                     the classes a dataset has
 --   idyll run . -- serve <weights dir> [port] [key=value...]   the generator over HTTP, for the app (docs/app.md)
 --   idyll run . -- tokens <tokenizer dir> <text>             Qwen2 token ids of a text
 
@@ -16,15 +19,19 @@ use Std.Time as Time
 use Bpe as Bpe
 use Collect as Collect
 use Server as Server
+use Train as Train
+use Data as Data
+use Data (DataClass, Info)
+use Std.Exn (Exn, toResult)
 use Sys as Sys
 
 usage : String
-usage = "usage: idyll run . -- collect <config.json> | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text>"
+usage = "usage: idyll run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text>"
 
 -- The commands that still run through Meadow.
 onMeadow : List String
 onMeadow = #[
-  "train", "rl", "sample", "classes", "generate", "edit-tasks", "edit", "captions",
+  "rl", "generate", "edit-tasks", "edit", "captions",
   "tokenize", "latents", "train-t2i", "t2i", "t2i-params", "text-model", "text-check"
 ]
 
@@ -41,10 +48,17 @@ tokens args =
         (ids, encoding) ->
           putStrLn "${showIds ids}\n(loaded in ${Time.formatNanos loading}, encoded in ${Time.formatNanos encoding})"
 
-command : Vector String -> () ! {Console, Process, Fs, Time, Abort, Div}
+-- Each class of a dataset: its index, name and caption.
+classLine : DataClass -> () ! Console
+classLine c = putStrLn (S.fromInt (DataClass.index c) ++ "\t" ++ DataClass.name c ++ "\t" ++ DataClass.caption c)
+
+command : Vector String -> () ! {Console, Process, Fs, Time, Abort, Div, Exn String}
 command args =
   let name = V.getOr "" args 0 in
   if name == "collect" then Collect.collect (V.getOr "" args 1)
+  else if name == "train" then Train.train (V.getOr "" args 1)
+  else if name == "sample" then Train.sample (V.getOr "" args 1) (case S.toInt (V.getOr "" args 2) of { Just n -> n; Nothing -> 16 }) (V.toList (V.drop args 3))
+  else if name == "classes" then V.forEach classLine (Info.classes (Data.describe (V.getOr "" args 1)))
   else if name == "serve" then Server.command (V.toList (V.drop args 1))
   else if name == "tokens" then tokens args
   else if L.any (\(c : String) -> c == name) onMeadow then
@@ -54,5 +68,9 @@ command args =
 main : () -> () ! Eff
 main () =
   let u = Sys.fromStart () in
-  handle command (V.fromList (args ())) with
-    abort why k -> let u = putStrLn ("failed: " ++ why) in exit 1
+  let r = handle toResult (\(v : ()) -> command (V.fromList (args ()))) with
+        abort why k -> let w = putStrLn ("failed: " ++ why) in let x = exit 1 in Ok ()
+  in
+  case r of
+    Ok _ -> ()
+    Err why -> let w = putStrLn ("failed: " ++ why) in exit 1
