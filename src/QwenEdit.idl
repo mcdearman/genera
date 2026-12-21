@@ -1,0 +1,535 @@
+-- QwenEdit: instruction editing with Qwen-Image-Edit's open weights
+-- (Apache 2.0, https://huggingface.co/Qwen/Qwen-Image-Edit), as diffusers'
+-- `QwenImageEditPipeline` does it, run by Genera's ports:
+--
+--   source --Resample--> working size --QwenVision--> image tokens --+
+--     |                                                              |
+--     |           instruction --Bpe, template-----------------------+--QwenText--> text states
+--     +--QwenVae.encode--> source latents --+                                        |
+--                                           +--QwenDit (with noise) + QwenSchedule <-+
+--                                                    --> latents --QwenVae--> image
+--
+-- What differs from text-to-image (`QwenImage`):
+--
+-- 1. **Working size.** The source is resized (Pillow's Lanczos) to about
+--    1024 x 1024 pixels of area with its aspect ratio, each side rounded to a
+--    multiple of 32 (`workingSize`); the output has that size too, unless
+--    asked otherwise (multiples of 16).
+-- 2. **The prompt sees the image.** The chat template has another system
+--    message and `<|vision_start|><|image_pad|><|vision_end|>` before the
+--    instruction. The image processor resizes the working image again
+--    (bicubic, to multiples of 28) and cuts it into patches; Qwen2.5-VL's
+--    vision tower turns them into one embedding per 28 x 28 pixels, which
+--    replace the image-pad token (expanded to as many tokens). Those tokens
+--    get 3-D rope positions. The first 64 tokens' states (the system message
+--    and the user turn's opening, up to `<|vision_start|>`) are dropped, so
+--    the text states start at `<|vision_start|>` and include the image's.
+--    There is no cut at a maximum length. The negative prompt is encoded
+--    with the image too.
+-- 3. **The source's latents.** The working image is encoded by the VAE (the
+--    posterior's mean), normalized per channel, packed 2 x 2 like the noise,
+--    and appended after the noise tokens at every step; the transformer's
+--    rope puts it one frame on (`QwenDit.ropeFor`), and only the prediction
+--    for the noise tokens is used. The schedule's shift counts only the
+--    noise tokens.
+-- 4. Guidance is true CFG with the norm rescale, as before; the defaults
+--    follow the model card: 50 steps, cfg 4, negative prompt " ".
+--
+-- One difference from diffusers 0.43 with transformers 5 is deliberate:
+-- there the pipeline does not pass `mm_token_type_ids`, so transformers falls
+-- back to 1-D positions for the image tokens. Qwen-Image-Edit was released
+-- (and, presumably, trained) with transformers 4.5x, whose `get_rope_index`
+-- gave them 3-D positions; this port does that, and the parity check passes
+-- `mm_token_type_ids` so the reference does it too.
+--
+--   idyll run . -- edit <weights dir> <source.png> <out.png> "<instruction>" [key=value...]
+--
+-- with keys steps (50), cfg (4.0), seed (0), negative (" "), area (1048576,
+-- the working size's area in pixels), width and height (the output's;
+-- default the working size), and dump (a .safetensors file to write the text
+-- states `cond`, `uncond` and the packed source latents `image_latents` to,
+-- and, beside it, the text encoder's inputs and inner states: see
+-- `dumpTextParts`, and the first step's inputs and predictions in
+-- <stem>-dit.safetensors), vision32 (with dump: also run the vision tower in
+-- float32) and dtype (auto: bfloat16 on a GPU, float32 on the CPU). The weights directory is a local copy of
+-- Qwen/Qwen-Image-Edit (`processor/`, `text_encoder/`, `transformer/`, `vae/`,
+-- `scheduler/`).
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.String as S
+use Std.Bool (not)
+use Std.Json as Json
+use Std.Json (Json)
+use Std.Time as Time
+use Std.Num.Float as F
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.Tuple (fst, snd)
+use Std.Exn (Exn)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Fields as J
+use Bpe as Bpe
+use Bpe (Tokenizer)
+use Resample as Resample
+use QwenText as QwenText
+use QwenVision as QwenVision
+use QwenDit as QwenDit
+use QwenVae as QwenVae
+use QwenSchedule as Schedule
+use QwenImage as QwenImage
+use Images as Images
+use Hub as Hub
+
+-- --- sizes -------------------------------------------------------------------
+
+-- diffusers' `calculate_dimensions`: the (width, height) of about `area`
+-- pixels with the aspect ratio width / height = `ratio`, each a multiple of
+-- 32, rounded as Python rounds (halves to even).
+@pub
+workingSize : Int -> Float -> (Int, Int)
+workingSize area ratio =
+  let width = F.sqrt (toFloat area * ratio) in
+  let height = width / ratio in
+  (QwenVision.roundHalfEven (width / 32.0) * 32, QwenVision.roundHalfEven (height / 32.0) * 32)
+
+-- --- the prompt --------------------------------------------------------------
+
+@pub
+templateStart : String
+templateStart = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n<|vision_start|>"
+
+@pub
+templateEnd : String
+templateEnd = "<|im_end|>\n<|im_start|>assistant\n"
+
+-- The template's tokens before `<|vision_start|>`, whose states are dropped.
+@pub
+templateDrop : Int
+templateDrop = 64
+
+-- The token ids of `prompt` in the edit template with `imageTokens` copies of
+-- the image-pad token `imageToken`: what Qwen2VLProcessor makes of the
+-- template once it has expanded `<|image_pad|>`. Added tokens cut the text,
+-- so the parts on either side of the image tokens tokenize on their own.
+@pub
+@terminating
+promptIds : Tokenizer -> Int -> Int -> String -> Vector Int
+promptIds tok imageToken imageTokens prompt =
+  if False then promptIds tok imageToken imageTokens prompt else
+  V.append (V.append (Bpe.encode tok templateStart) (V.replicate imageTokens imageToken))
+    (Bpe.encode tok ("<|vision_end|>" ++ prompt ++ templateEnd))
+
+-- The text states (1, n, dim) of `prompt` about an image whose vision-tower
+-- embeddings are `image`, (rows * columns, dim), for a grid of `rows` x
+-- `columns` merged patches: the language model's last hidden states past the
+-- template's first 64 tokens. They belong to the caller's scope.
+@pub
+@terminating
+encodePrompt : QwenText.Model -> Tokenizer -> Tensor -> (Int, Int) -> String -> Tensor ! T.Torch
+encodePrompt text tok image units prompt =
+  if False then encodePrompt text tok image units prompt else
+  let ids = promptIds tok (QwenText.Config.imageToken (QwenText.Model.config text)) (fst units * snd units) prompt in
+  let total = V.length ids in
+  T.noGrad (\(u : ()) -> T.scope (\(v : ()) ->
+    let hidden = QwenText.forwardWithImage text ids image units in
+    T.keep (T.narrow 1 templateDrop (total - templateDrop) hidden)))
+
+-- --- the pipeline ------------------------------------------------------------
+
+@pub
+record Settings = {
+  steps : Int,
+  cfg : Float,
+  seed : Int,
+  negative : String,
+  area : Int,
+  width : Int,
+  height : Int,
+  dump : String,
+  vision32 : Bool,
+  dtype : String
+}
+
+@pub
+settingsOf : List String -> Settings
+settingsOf options =
+  Settings {
+    steps = QwenImage.optionInt options "steps" 50,
+    cfg = QwenImage.optionFloat options "cfg" 4.0,
+    seed = QwenImage.optionInt options "seed" 0,
+    negative = QwenImage.optionValue options "negative" " ",
+    area = QwenImage.optionInt options "area" 1048576,
+    width = QwenImage.optionInt options "width" 0,
+    height = QwenImage.optionInt options "height" 0,
+    dump = QwenImage.optionValue options "dump" "",
+    vision32 = QwenImage.optionValue options "vision32" "0" == "1",
+    dtype = QwenImage.optionValue options "dtype" "auto"
+  }
+
+say : String -> () ! Console
+say line = putStrLn ("edit: " ++ line)
+
+-- A line saying what took the time since `started`.
+took : String -> Int -> () ! {Console, Time}
+took what started = say (what ++ " (" ++ Time.formatNanos (monotonic () - started) ++ ")")
+
+-- `dump`'s path without `.safetensors`, for the files written beside it.
+@pub
+dumpStem : String -> String
+dumpStem dump = if S.endsWith ".safetensors" dump then S.take dump (S.byteLength dump - 12) else dump
+
+-- The text encoder's layers whose output `dump` keeps: the first two, the
+-- middle one and the one before the last.
+@pub
+tappedLayers : Int -> List Int
+tappedLayers layers = L.filter (\(i : Int) -> i < layers) (0 :: 1 :: layers / 2 - 1 :: layers - 2 :: Nil)
+
+-- On the CPU in float32.
+copy : Tensor -> Tensor ! T.Torch
+copy t = T.to T.Cpu (T.cast T.Float32 t)
+
+-- What `dumpTextParts` writes about the image and the prompt.
+record Parts = { pixels : Tensor, grid : (Int, Int), image : Tensor, units : (Int, Int) }
+
+-- The vision tower in float32, for `vision32`.
+@terminating
+vision32Parts : String -> Device -> Parts -> List (String, Tensor) ! {T.Torch, Fs, Abort}
+vision32Parts dir device parts =
+  if False then vision32Parts dir device parts else
+  T.scope (\(u : ()) ->
+    let vision = QwenVision.load (dir ++ "/text_encoder") T.Float32 device in
+    ("image_embeds_f32", T.keep (copy (QwenVision.forward vision parts.pixels parts.grid))) :: Nil)
+
+-- For `dump=<parts>`: writes <parts minus .safetensors>-text.safetensors
+-- with what the text encoder sees and makes for the instruction, so a run on
+-- real weights can be compared with transformers step by step
+-- (`tools/parity/qwen_edit_gpu_compare.py`): the processor's `pixels`, the
+-- `grid` (gridH, gridW), the vision tower's `image_embeds` (and, with
+-- `vision32=1`, `image_embeds_f32` from the tower in float32), the
+-- `input_ids`, and the hidden states of the whole templated prompt after the
+-- image is spliced in (`embeds`), after the tapped layers (`layer{i}`), and
+-- after the final norm (`final`).
+@terminating
+dumpTextParts : Settings -> String -> Device -> QwenText.Model -> Tokenizer -> Parts -> String -> () ! {T.Torch, Fs, Console, Abort}
+dumpTextParts settings dir device text tok parts instruction =
+  if False then dumpTextParts settings dir device text tok parts instruction else
+  T.scope (\(u : ()) ->
+    let units = parts.units in
+    let config = QwenText.Model.config text in
+    let ids = promptIds tok (QwenText.Config.imageToken config) (fst units * snd units) instruction in
+    let tapped = T.noGrad (\(v : ()) -> QwenText.forwardWithImageTaps text ids parts.image units (tappedLayers (QwenText.Config.layers config))) in
+    let f32 = if settings.vision32 then vision32Parts dir device parts else Nil in
+    let path = dumpStem settings.dump ++ "-text.safetensors" in
+    let front = ("pixels", copy parts.pixels) :: ("grid", T.fromInts (2 :: Nil) (fst parts.grid :: snd parts.grid :: Nil))
+          :: ("image_embeds", copy parts.image) :: ("input_ids", T.fromInts (V.length ids :: Nil) (V.toList ids)) :: Nil
+    in
+    let w = T.saveWeights path (L.append front (L.append f32 (L.append (snd tapped) (("final", copy (fst tapped)) :: Nil)))) in
+    say ("text parts written to " ++ path))
+
+-- The instruction's and the negative prompt's text states, kept.
+@terminating
+prompts : Settings -> String -> Dtype -> Device -> Tensor -> String -> (Tensor, Tensor) ! {T.Torch, Fs, Console, Time, Abort}
+prompts settings dir dtype device working instruction =
+  if False then prompts settings dir dtype device working instruction else
+  T.scope (\(u : ()) ->
+    let t0 = monotonic () in
+    let tok = Bpe.load (dir ++ "/processor") in
+    let a = took "tokenizer" t0 in
+    let processor = QwenVision.processorOf (J.load (dir ++ "/processor/preprocessor_config.json")) in
+    let processed = QwenVision.preprocess processor working in
+    let pixels = fst processed in
+    let grid = snd processed in
+    let merge = QwenVision.Processor.merge processor in
+    let units = (fst grid / merge, snd grid / merge) in
+    let image = T.scope (\(v : ()) ->
+          let t1 = monotonic () in
+          let vision = QwenVision.load (dir ++ "/text_encoder") dtype device in
+          let b = took "vision tower loaded" t1 in
+          let t2 = monotonic () in
+          let embedded = QwenVision.forward vision pixels grid in
+          let c = took "image encoded" t2 in
+          T.keep embedded)
+    in
+    let t3 = monotonic () in
+    let text = QwenText.load (dir ++ "/text_encoder") dtype device in
+    let d = took "text encoder loaded" t3 in
+    let parts = Parts { pixels = pixels, grid = grid, image = image, units = units } in
+    let e = if settings.dump == "" then () else dumpTextParts settings dir device text tok parts instruction in
+    let c = encodePrompt text tok image units instruction in
+    let f = say ("prompt: " ++ S.fromInt (T.size c 1) ++ " tokens, " ++ S.fromInt (fst units * snd units) ++ " of them the image's") in
+    let un = if Settings.cfg settings > 1.0 then encodePrompt text tok image units settings.negative else c in
+    (T.keep c, T.keep un))
+
+-- The working image's latents, normalized and packed, kept.
+@terminating
+sourceLatents : String -> Dtype -> Device -> Tensor -> Tensor ! {T.Torch, Fs, Console, Time, Abort, Mut}
+sourceLatents dir dtype device working =
+  if False then sourceLatents dir dtype device working else
+  T.scope (\(u : ()) ->
+    let t0 = monotonic () in
+    let vae = QwenVae.load (dir ++ "/vae") dtype device in
+    let a = took "VAE loaded" t0 in
+    let pixels = T.unsqueeze 0 (T.addScalar (0.0 - 1.0) (T.mulScalar (2.0 / 255.0) working)) in
+    let t1 = monotonic () in
+    let z = T.noGrad (\(v : ()) -> QwenVae.normalize vae (QwenVae.encode vae (T.cast dtype pixels))) in
+    let b = took "source encoded" t1 in
+    T.keep (Schedule.pack z))
+
+-- What every denoising step uses.
+record Run = {
+  dit : QwenDit.Model,
+  condRope : QwenDit.Ropes,
+  uncondRope : QwenDit.Ropes,
+  cond : Tensor,
+  uncond : Tensor,
+  imageLatents : Tensor,
+  noiseTokens : Int,
+  sigmas : Vector Float,
+  shapes : List (Int, Int, Int),
+  guided : Bool,
+  scale : Float,
+  runDtype : Dtype,
+  runDevice : Device,
+  runDump : String
+}
+
+-- The transformer's prediction for the noise tokens.
+predict : Run -> QwenDit.Ropes -> Tensor -> Tensor -> Tensor -> Tensor ! T.Torch
+predict run ropes input states t = T.narrow 1 0 run.noiseTokens (QwenDit.forwardWith run.dit ropes input states t)
+
+shapeInts : List (Int, Int, Int) -> List Int
+shapeInts Nil = Nil
+shapeInts ((f, h, w) :: rest) = f :: h :: w :: shapeInts rest
+
+-- With a dump, the first step's inputs and predictions.
+@terminating
+dumpFirstStep : Run -> Tensor -> Tensor -> Tensor -> Tensor -> Tensor -> Tensor -> () ! {T.Torch, Console}
+dumpFirstStep run z t v vu velocity after =
+  if False then dumpFirstStep run z t v vu velocity after else
+  let path = dumpStem run.runDump ++ "-dit.safetensors" in
+  let sigmas = run.sigmas in
+  let w = T.saveWeights path (
+        ("latents", copy z) :: ("timestep", copy t) :: ("sigmas", T.fromFloats (V.length sigmas :: Nil) (V.toList sigmas))
+        :: ("shapes", T.fromInts (2 :: 3 :: Nil) (shapeInts run.shapes))
+        :: ("velocity_cond", copy v) :: ("velocity_uncond", copy vu) :: ("velocity", copy velocity) :: ("next", copy after) :: Nil)
+  in say ("first step written to " ++ path)
+
+-- One step from the latents `z` at sigma i.
+@terminating
+denoise : Run -> Int -> Tensor -> Tensor ! {T.Torch, Console}
+denoise run i z =
+  if False then denoise run i z else
+  T.scope (\(u : ()) ->
+    let sigma = V.getOr 0.0 run.sigmas i in
+    let next = V.getOr 0.0 run.sigmas (i + 1) in
+    let t = T.cast run.runDtype (T.to run.runDevice (T.full (1 :: Nil) sigma)) in
+    let input = T.cat 1 (z :: run.imageLatents :: Nil) in
+    let v = predict run run.condRope input run.cond t in
+    let vu = if run.guided then predict run run.uncondRope input run.uncond t else v in
+    let velocity = if run.guided then Schedule.guide run.scale v vu else v in
+    let after = T.cast run.runDtype (Schedule.step sigma next (T.cast T.Float32 velocity) (T.cast T.Float32 z)) in
+    let d = if run.runDump == "" or i != 0 then () else dumpFirstStep run z t v vu velocity after in
+    -- With a dump, every step's latents too, for comparing whole
+    -- trajectories from the same starting noise.
+    let e = if run.runDump == "" then ()
+          else T.saveWeights (dumpStem run.runDump ++ "-step-" ++ S.fromInt i ++ ".safetensors")
+            (if i == 0 then ("start", copy z) :: ("after", copy after) :: Nil else ("after", copy after) :: Nil)
+    in
+    T.keep after)
+
+@terminating
+denoiseFrom : Run -> Int -> Int -> Tensor -> Tensor ! {T.Torch, Console}
+denoiseFrom run i steps z =
+  if i >= steps then z
+  else
+    let out = denoise run i z in
+    let u = if (i + 1) % 10 == 0 then say ("step " ++ S.fromInt (i + 1)) else () in
+    denoiseFrom run (i + 1) steps out
+
+-- The final latents (1, 16, height / 8, width / 8).
+@terminating
+sampleLatents : Settings -> String -> Dtype -> Device -> Tensor -> Tensor -> Tensor -> (Int, Int) -> (Int, Int) -> Tensor ! {T.Torch, Fs, Console, Time, Abort}
+sampleLatents settings dir dtype device cond uncond imageLatents size work =
+  if False then sampleLatents settings dir dtype device cond uncond imageLatents size work else
+  let latentH = snd size / 8 in
+  let latentW = fst size / 8 in
+  let shapes = (1, latentH / 2, latentW / 2) :: (1, snd work / 16, fst work / 16) :: Nil in
+  let noiseTokens = (latentH / 2) * (latentW / 2) in
+  let scheduler = Schedule.settingsOf (J.load (dir ++ "/scheduler/scheduler_config.json")) in
+  let sigmas = Schedule.sigmas scheduler settings.steps noiseTokens in
+  T.scope (\(u : ()) ->
+    let t0 = monotonic () in
+    let dit = QwenDit.load (dir ++ "/transformer") dtype device in
+    let a = took "transformer loaded" t0 in
+    let condRope = QwenDit.ropeFor dit shapes (T.size cond 1) in
+    let uncondRope = QwenDit.ropeFor dit shapes (T.size uncond 1) in
+    let s = T.manualSeed settings.seed in
+    let start = T.cast dtype (Schedule.pack (T.to device (T.randn (1 :: 16 :: latentH :: latentW :: Nil)))) in
+    let run = Run {
+          dit = dit, condRope = condRope, uncondRope = uncondRope, cond = cond, uncond = uncond,
+          imageLatents = imageLatents, noiseTokens = noiseTokens, sigmas = sigmas, shapes = shapes,
+          guided = Settings.cfg settings > 1.0, scale = Settings.cfg settings,
+          runDtype = dtype, runDevice = device, runDump = settings.dump
+        }
+    in
+    let t1 = monotonic () in
+    let final = denoiseFrom run 0 settings.steps start in
+    let b = took (S.fromInt settings.steps ++ " steps") t1 in
+    T.keep (Schedule.unpack latentH latentW final))
+
+-- Images from latents, by the VAE in `dir`, (1, 3, H, W) in float32 on the CPU.
+@terminating
+decodeWith : String -> Dtype -> Device -> Tensor -> Tensor ! {T.Torch, Fs, Console, Time, Abort, Mut}
+decodeWith dir dtype device latents =
+  if False then decodeWith dir dtype device latents else
+  T.scope (\(u : ()) ->
+    let t0 = monotonic () in
+    let vae = QwenVae.load (dir ++ "/vae") dtype device in
+    let a = took "VAE loaded" t0 in
+    let t1 = monotonic () in
+    let image = T.noGrad (\(v : ()) -> QwenVae.decode vae (QwenVae.denormalize vae (T.cast dtype latents))) in
+    let b = took "decoded" t1 in
+    T.keep (T.to T.Cpu (T.cast T.Float32 image)))
+
+-- The working image, 8-bit values (3, workH, workW), kept.
+working : Device -> Int -> Int -> Tensor -> Tensor ! T.Torch
+working device workH workW source =
+  T.scope (\(u : ()) ->
+    let s = T.to device source in
+    T.keep (if T.size s 1 == workH and T.size s 2 == workW then s else Resample.resize Resample.Filter.Lanczos workH workW s))
+
+dtypeOf : String -> Device -> Dtype
+dtypeOf name device =
+  if name == "bfloat16" then T.BFloat16
+  else if name == "float32" then T.Float32
+  else if device == T.Cpu then T.Float32
+  else T.BFloat16
+
+-- The edit of `source` (3, H, W), 8-bit values, by `instruction`: an image
+-- (1, 3, height, width) in [-1, 1] on the CPU.
+@pub
+@terminating
+edit : String -> Tensor -> String -> Settings -> Tensor ! {T.Torch, Fs, Console, Time, Abort, Mut}
+edit dir source instruction settings =
+  if False then edit dir source instruction settings else
+  let device = T.defaultDevice () in
+  let dtype = dtypeOf (Settings.dtype settings) device in
+  let work = workingSize settings.area (toFloat (T.size source 2) / toFloat (T.size source 1)) in
+  let workW = fst work in
+  let workH = snd work in
+  let width = (if Settings.width settings > 0 then Settings.width settings else workW) / 16 * 16 in
+  let height = (if Settings.height settings > 0 then Settings.height settings else workH) / 16 * 16 in
+  let a = say ("source " ++ S.fromInt (T.size source 2) ++ " x " ++ S.fromInt (T.size source 1) ++ ", working size "
+        ++ S.fromInt workW ++ " x " ++ S.fromInt workH ++ ", output " ++ S.fromInt width ++ " x " ++ S.fromInt height)
+  in
+  let image = working device workH workW source in
+  let texts = prompts settings dir dtype device image instruction in
+  let cond = fst texts in
+  let uncond = snd texts in
+  let imageLatents = sourceLatents dir dtype device image in
+  let b = if settings.dump == "" then ()
+        else T.saveWeights settings.dump (("cond", copy cond) :: ("uncond", copy uncond) :: ("image_latents", copy imageLatents) :: Nil)
+  in
+  let latents = sampleLatents settings dir dtype device cond uncond imageLatents (width, height) work in
+  decodeWith dir dtype device latents
+
+-- The argument at `i`, or "".
+argAt : List String -> Int -> String
+argAt Nil i = ""
+argAt (a :: rest) i = if i == 0 then a else argAt rest (i - 1)
+
+-- The `edit` command.
+@pub
+command : List String -> () ! {Console, Process, Fs, Time, Abort, Mut, Exn String}
+command args =
+  let dir = argAt args 0 in
+  let sourcePath = argAt args 1 in
+  let out = argAt args 2 in
+  let instruction = argAt args 3 in
+  if dir == "" or sourcePath == "" or out == "" or instruction == "" then
+    putStrLn "usage: idyll run . -- edit <weights dir> <source.png> <out.png> <instruction> [steps=50] [cfg=4.0] [seed=0] [negative=...] [area=1048576] [width=...] [height=...] [dump=parts.safetensors] [vision32=1] [dtype=auto|float32|bfloat16]"
+  else
+    let settings = settingsOf (L.drop 4 args) in
+    T.run (\(u : ()) -> T.scope (\(v : ()) ->
+      let source = Images.loadRgb sourcePath in
+      let image = T.noGrad (\(w : ()) -> edit dir source instruction settings) in
+      putStrLn (Images.savePng out 1 image)))
+
+-- --- tests -------------------------------------------------------------------
+
+use Std.Test (assertEq)
+use Sys as Sys
+
+li : List Int -> List Int
+li xs = xs
+
+@test
+workingSizesAsDiffusers : () -> () ! Test
+workingSizesAsDiffusers () =
+  let area = 1048576 in
+  assertEq
+    (workingSize area 1.0 :: workingSize area (170.0 / 150.0) :: workingSize area (1920.0 / 1080.0) :: workingSize area (3.0 / 4.0) :: Nil)
+    ((1024, 1024) :: (1088, 960) :: (1376, 768) :: (896, 1184) :: Nil)
+    "calculate_dimensions(1024 * 1024, w / h)"
+
+-- Whether a fixture case's ids are the ones made here.
+caseMatches : Tokenizer -> Json -> Bool ! Abort
+caseMatches tok c =
+  let ids = promptIds tok 151655 (J.int (J.field "image_tokens" c)) (J.text (J.field "prompt" c)) in
+  V.toList ids == V.toList (J.ints (J.field "ids" c))
+
+-- The template's ids are the ones Qwen2VLProcessor makes, image tokens
+-- expanded (from `tools/parity/qwen_edit_pipeline.py`).
+@test
+templatesAsTheProcessor : () -> () ! {Test, Process, Fs, Abort}
+templatesAsTheProcessor () =
+  let start = Sys.fromStart () in
+  let refs = "/home/user/refs/qwen-image-edit/processor" in
+  if not (exists (refs ++ "/vocab.json")) then ()
+  else
+    let tok = Bpe.load refs in
+    let fixture = J.load "tests/fixtures/qwen_edit/tokens.json" in
+    let cases = V.toList (J.items (J.field "cases" fixture)) in
+    let checked = L.map (\(c : Json) -> caseMatches tok c) cases in
+    assertEq (checked, J.int (J.field "drop" fixture)) (L.map (\(c : Json) -> True) cases, templateDrop) "the processor's ids, and 64 dropped"
+
+storedOf : List (String, Json) -> HashMap String () -> HashMap String ()
+storedOf Nil m = m
+storedOf ((n, j) :: rest) m = storedOf rest (H.insert n () m)
+
+-- The stored names in a checkpoint's index.
+storedNames : String -> HashMap String () ! {Fs, Abort}
+storedNames path = case Json.asObject (J.field "weight_map" (J.load path)) of
+  Just entries -> storedOf (V.toList entries) H.empty
+  Nothing -> H.empty
+
+missing : HashMap String () -> List String -> List String
+missing stored wanted = L.filter (\(n : String) -> not (H.member n stored)) wanted
+
+-- Every weight the edit pipeline reads is in the published checkpoint, and
+-- all it stores is read but the language model's head.
+@test
+realWeightNamesExist : () -> () ! {Test, Console, Fs, Abort}
+realWeightNamesExist () =
+  let refs = "/home/user/refs/qwen-image-edit" in
+  if not (isDir (refs ++ "/transformer")) then putStrLn ("qwen edit: " ++ refs ++ " is absent; skipping the weight-name check")
+  else
+    let textStored = storedNames (refs ++ "/text_encoder/model.safetensors.index.json") in
+    let textConfig = Hub.config (refs ++ "/text_encoder") in
+    let textWanted = L.append
+          (L.map (\(n : String) -> "model." ++ n) (QwenText.weightNames (QwenText.configOf textConfig)))
+          (L.map (\(n : String) -> "visual." ++ n) (QwenVision.weightNames (QwenVision.configOf textConfig)))
+    in
+    let ditStored = storedNames (refs ++ "/transformer/diffusion_pytorch_model.safetensors.index.json") in
+    let ditWanted = QwenDit.weightNames (QwenDit.configOf (Hub.config (refs ++ "/transformer"))) in
+    assertEq
+      (missing textStored textWanted, L.length textWanted, H.size textStored, missing ditStored ditWanted, L.length ditWanted, H.size ditStored)
+      (Nil, 728, 729, Nil, H.size ditStored, H.size ditStored)
+      "the text encoder's weights but lm_head, and all of the transformer's"
