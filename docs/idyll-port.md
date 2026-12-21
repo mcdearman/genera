@@ -145,6 +145,9 @@ MeadowTorch's is now.
 - README, ROADMAP and `docs/app.md`: Idyll in place of Meadow.
 - Remove `Meadow.toml` and every `.mw`.
 
+Both builds share one limitation: `edit` with a non-square output fails at
+the final PNG, as `Images.savePng` takes square images.
+
 ## Running the tests
 
 `idyll test` runs each test as a `meadow` process of its own, as many at
@@ -181,6 +184,10 @@ elsewhere.
   - `edit-tasks data/trial <out> 40 5`: the same tasks (Idyll's `Std.Random`
     draws what Meadow's did), byte-identical tensors, and the same pixels
     in the contact sheet;
+  - `generate` and `edit` on tiny random Qwen-shaped weights (the test
+    fixtures' VAE and transformer, the real tokenizer), with and without
+    guidance: the same pixels; `edit`'s `dump=` files byte-identical. Tests
+    that need the real Qwen-Image weights skip without them, in both builds;
   - `rl` for 3 rounds from the smoke-cpu run: the same `rl.jsonl` (but the
     timings), the same `config.json`, and byte-identical checkpoint tensors.
 
@@ -188,9 +195,8 @@ elsewhere.
 
 | Done in Idyll | Tests |
 | --- | --- |
-| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server, Nn, Images, Hub, Data, Dit, Flow, Train, Rewards, EditTasks, Grpo | every Meadow test of these modules, and a few more |
-| Commands: `collect`, `serve`, `tokens`, `train`, `sample`, `classes`, `edit-tasks`, `rl` | |
+| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server, Nn, Images, Hub, Data, Dit, Flow, Train, Rewards, EditTasks, Grpo, Resample, QwenSchedule, QwenVae, QwenDit, QwenText, QwenVision, QwenImage, QwenEdit | every Meadow test of these modules, and a few more |
+| Commands: `collect`, `serve`, `tokens`, `train`, `sample`, `classes`, `edit-tasks`, `rl`, `generate`, `edit` | |
 
-Still in Meadow: Resample and
-the Qwen modules (`generate`, `edit`); Captions, TextEncoder, Latents,
-LatentDit, LatentFlow, TrainT2I (the text-to-image commands).
+Still in Meadow: Captions, TextEncoder, Latents, LatentDit, LatentFlow,
+TrainT2I (the text-to-image commands).
