@@ -43,6 +43,7 @@
 -- in docs/idyll-port.md.
 
 use Std.Json as Json
+use Fields as J
 use Std.String as S
 use Std.Bool (not)
 use Std.Bytes (stringToBytes, bytesLength)
@@ -124,10 +125,10 @@ object : List (String, Json.Json) -> Json.Json
 object fields = Json.jObject (V.fromList fields)
 
 error : Int -> String -> Response
-error status why = Http.json status (Json.render (object (("error", Json.jString why) :: Nil)))
+error status why = Http.json status (J.render (object (("error", Json.jString why) :: Nil)))
 
 ok : Json.Json -> Response
-ok j = Http.json 200 (Json.render j)
+ok j = Http.json 200 (J.render j)
 
 put : String -> String -> () ! Fs
 put path text = let r = writeString path text in ()
@@ -412,8 +413,8 @@ create cfg asked kind from =
   let u = createDirAll d in
   let v = if kind == "edit" then let c = copy from (d ++ "/source.png") in () else () in
   let fields = askedFields asked kind (jsonText asked "prompt" "") (jsonInt asked "size" 1024) (jsonText asked "source_job" "") (now () / 1000) in
-  let w = put (d ++ "/job.json") (Json.render (object fields)) in
-  Http.json 201 (Json.render (jobJson cfg id))
+  let w = put (d ++ "/job.json") (J.render (object fields)) in
+  Http.json 201 (J.render (jobJson cfg id))
 
 -- Takes a new job from a request's JSON body.
 @terminating
@@ -462,7 +463,7 @@ upload cfg body =
     let id = "u" ++ S.drop (newId ()) 1 in
     let u = createDirAll (uploadsDir cfg) in
     case rename body (uploadsDir cfg ++ "/" ++ id ++ ".png") of
-      Ok _ -> Http.json 201 (Json.render (object (("id", Json.jString id) :: Nil)))
+      Ok _ -> Http.json 201 (J.render (object (("id", Json.jString id) :: Nil)))
       Err why -> error 500 why
 
 -- The answer to a request about the job `id`.

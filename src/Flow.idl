@@ -56,6 +56,11 @@ settingsOf json = Settings {
   guidance = J.floatOr 3.0 "guidance" json
 }
 
+-- `flow` sampling with another guidance scale.
+@pub
+withGuidance : Settings -> Float -> Settings
+withGuidance flow guidance = { flow | guidance = guidance }
+
 -- `t` (batch) shaped to multiply images (batch, c, h, w).
 @pub
 perImage : Tensor -> Tensor ! T.Torch
@@ -146,6 +151,7 @@ use Std.Exn (Exn, toResult)
 li : List Int -> List Int
 li xs = xs
 
+@pub
 tiny : () -> Config ! {Abort, Exn String}
 tiny u = Dit.configOf (J.parse "{\"image_size\": 8, \"patch\": 4, \"dim\": 32, \"depth\": 1, \"heads\": 2, \"classes\": 3}")
 

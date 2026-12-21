@@ -1,6 +1,7 @@
 -- Dataset: the text of a dataset's `dataset.json`.
 
 use Std.Json as Json
+use Fields as J
 use Std.Collections.List as L
 use Std.Collections.Vector as V
 use Std.Collections.Vector (Vector)
@@ -24,4 +25,4 @@ text split imageSize classes shards =
           :: ("classes", Json.jArray classes)
           :: ("shards", Json.jArray (V.fromList (L.map shardJson shards)))
           :: Nil
-  in Json.renderIndented (Json.jObject (V.fromList fields))
+  in J.renderIndented (Json.jObject (V.fromList fields))

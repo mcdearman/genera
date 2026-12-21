@@ -1,0 +1,847 @@
+-- Grpo: reinforcement learning for the flow model, as Flow-GRPO does it
+-- (Liu et al. 2025, "Flow-GRPO: Training Flow Matching Models via Online RL").
+--
+--   idyll run . -- rl configs/rl-cpu.json
+--
+-- The ODE sampler is deterministic, so a sample has no probability to raise.
+-- Sampling instead with an SDE that has the ODE's marginals makes every step
+-- a Gaussian, z_next ~ N(mean_theta(z, t), std^2 I), whose log-probability is
+-- differentiable in the weights; GRPO then raises the probability of the steps
+-- of trajectories that scored above their group.
+--
+-- --- the SDE, in Genera's convention ----------------------------------------
+--
+-- Genera's path (see `Flow`) is z_t = t x + (1 - t) e, e ~ N(0, s^2 I), with
+-- t = 0 noise and t = 1 the image, s = `noise_scale`. The ODE dz = v dt has
+-- v = E[x - e | z_t]. Flow-GRPO writes the same path with sigma = 1 - t and
+-- velocity pointing to the noise (-v); everything below is theirs, mapped.
+--
+-- 1. The score from the velocity. Writing x^ = E[x | z] and e^ = E[e | z],
+--    z = t x^ + (1 - t) e^ and v = x^ - e^ give e^ = z - t v (and
+--    x^ = z + (1 - t) v, which is what the network predicts). For a Gaussian
+--    perturbation the score is grad log p_t(z) = -e^ / ((1 - t) s^2), so
+--
+--      score = -(z - t v) / ((1 - t) s^2).
+--
+-- 2. Any diffusion coefficient g(t) gives an SDE with the ODE's marginals
+--    (Fokker-Planck: the extra drift (g^2 / 2) score cancels the extra
+--    diffusion (g^2 / 2) Laplacian):
+--
+--      dz = [v + (g^2 / 2) score] dt + g dW.
+--
+-- 3. Flow-GRPO's choice, sigma_t = a sqrt(sigma / (1 - sigma)), becomes
+--    g(t) = a s sqrt((1 - t) / t), with `noise_level` a (0.7 in Flow-GRPO);
+--    the factor s keeps the injected noise on the noise's scale. Then
+--    (g^2 / 2) score = -c (z - t v) with c = a^2 / (2 t), and an
+--    Euler-Maruyama step of size dt from t is
+--
+--      mean = z + dt [v - c (z - t v)] = (1 - c dt) z + dt (1 + c t) v
+--      std  = g(t) sqrt(dt)
+--
+--    which is exactly Flow-GRPO's `sde_step_with_logprob` under sigma = 1 - t,
+--    v_theirs = -v, dt_theirs = -dt.
+-- 4. At t = 0, g and c are infinite (the SDE forgets its start instantly);
+--    Flow-GRPO uses the next grid time there (`sigma_max = sigmas[1]`), and
+--    so does this: t is floored at the first step's end, t_1 = dt, in both
+--    g and c. With a = 0 the step is the ODE's Euler step.
+--
+-- Each step's log-probability is the Gaussian density of the sampled next
+-- state, a sum over pixels, kept (a) in total per image, (b) per patch of the
+-- model's patch size, summed over the patch's pixels and channels (for
+-- critique-level credit later), and (c) as the mean over pixels, which is
+-- what Flow-GRPO's ratio and clip range are defined on (`log_prob.mean`).
+--
+-- --- the update ---------------------------------------------------------------
+--
+-- Per round: `prompts` classes, `group` trajectories each from the SDE, the
+-- reward of each final image, advantages (r - mean) / (std + 1e-4) within
+-- each group, clipped to +-`adv_clip`. Then `updates` optimizer steps, each on
+-- a shuffled share of the trajectories and over `train_timesteps` of the
+-- steps (all by default): for each, the step's log-probability under the
+-- current policy for the stored (z_t, z_next), ratio = exp(new - old), and
+-- PPO's clipped surrogate -min(A r, A clip(r, 1 - eps, 1 + eps)), plus `beta`
+-- times the KL to the frozen reference, which for two Gaussians of one std is
+-- ||mean_theta - mean_ref||^2 / (2 std^2) (here per pixel, as Flow-GRPO's
+-- loss has it; the logs also give the sum). Gradients of the timesteps
+-- accumulate; then gradient clipping and an AdamW step. The first update of a
+-- round has ratio 1; later ones are where clipping acts.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.Json as Json
+use Std.Json (Json)
+use Std.String as S
+use Std.Time as Time
+use Std.Num.Float as F
+use Std.Num.Int (min, max)
+use Std.Num.Nat as N
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Exn (Exn, throw)
+use Std.Tuple (fst, snd)
+use Torch as T
+use Torch (Tensor, Device, Dtype, Optimizer)
+use Fields as J
+use Nn as Nn
+use Dit as Dit
+use Dit (Model, Config)
+use Flow as Flow
+use Train as Train
+use Images as Images
+use Safetensors as St
+
+fsum : List Float -> Float
+fsum xs = L.foldl (\(acc : Float) (x : Float) -> acc + x) 0.0 xs
+
+@pub
+meanOf : List Float -> Float
+meanOf Nil = 0.0
+meanOf xs = fsum xs / toFloat (L.length xs)
+
+-- --- the SDE step --------------------------------------------------------------
+
+-- The SDE's settings: `steps` equal steps from t = 0 to 1.
+@pub
+record Sde = { sdeSteps : Int, noiseLevel : Float, sdeNoiseScale : Float }
+
+@pub
+sdeOf : Int -> Float -> Float -> Sde
+sdeOf steps noiseLevel noiseScale = Sde { sdeSteps = steps, noiseLevel = noiseLevel, sdeNoiseScale = noiseScale }
+
+-- (c, std) of the step from grid time `i`: the score's weight c = a^2 / (2 t)
+-- and the step's deviation g(t) sqrt(dt), with t floored at dt (see the top).
+@pub
+stepScale : Sde -> Int -> (Float, Float)
+stepScale sde i =
+  let dt = 1.0 / toFloat sde.sdeSteps in
+  let t = toFloat i * dt in
+  let floored = Train.fmax t dt in
+  let a = sde.noiseLevel in
+  (a * a / (2.0 * floored), a * sde.sdeNoiseScale * F.sqrt ((1.0 - t) / floored) * F.sqrt dt)
+
+-- The mean of the step from grid time `i` at `z`, whose velocity is `v`:
+-- (1 - c dt) z + dt (1 + c t) v.
+@pub
+stepMean : Sde -> Int -> Tensor -> Tensor -> Tensor ! T.Torch
+stepMean sde i z v =
+  let dt = 1.0 / toFloat sde.sdeSteps in
+  let t = toFloat i * dt in
+  let c = fst (stepScale sde i) in
+  T.add (T.mulScalar (1.0 - c * dt) z) (T.mulScalar (dt * (1.0 + c * t)) v)
+
+-- The log-density of `x` under N(mean, std^2), elementwise.
+@pub
+logDensity : Float -> Tensor -> Tensor -> Tensor ! T.Torch
+logDensity std x mean =
+  let d = T.sub x mean in
+  T.addScalar (0.0 - F.ln std - 0.5 * F.ln (2.0 * F.pi)) (T.mulScalar (0.0 - 1.0 / (2.0 * std * std)) (T.mul d d))
+
+-- Every value of each item of a batch, summed: (batch, ...) -> (batch).
+@pub
+sumPerItem : Tensor -> Tensor ! T.Torch
+sumPerItem x = T.sumDim 1 (T.reshape (T.size x 0 :: T.numel x / T.size x 0 :: Nil) x)
+
+@pub
+meanPerItem : Tensor -> Tensor ! T.Torch
+meanPerItem x = T.meanDim 1 (T.reshape (T.size x 0 :: T.numel x / T.size x 0 :: Nil) x)
+
+-- Images' values (batch, c, h, w) summed over each p x p patch and the
+-- channels: (batch, h / p, w / p), in the patch grid's layout.
+@pub
+perPatch : Int -> Tensor -> Tensor ! T.Torch
+perPatch p x =
+  let b = T.size x 0 in
+  let c = T.size x 1 in
+  let gh = T.size x 2 / p in
+  let gw = T.size x 3 / p in
+  T.sumDim 1 (T.sumDim 3 (T.sumDim 5 (T.reshape (b :: c :: gh :: p :: gw :: p :: Nil) x)))
+
+-- Where a step's velocity comes from: the policy (a model guided by
+-- `guidance` as `Flow` guides, or the conditional velocity alone at 1, for
+-- `labels`), the exact velocity of Gaussian data N(mu, tau^2) under noise
+-- N(0, s^2) (for tests), or `z` scaled (for tests).
+@pub
+data Velocity = Policy (Flow.Settings) Float Model Tensor | Gaussian Float Float Float | Scaled Float
+
+-- The velocity at `z`, time `t`. For Gaussian data z_t is Gaussian jointly
+-- with x and e, with mean t mu and variance V = t^2 tau^2 + (1 - t)^2 s^2,
+-- so E[x - e | z] = mu + (t tau^2 - (1 - t) s^2) / V (z - t mu).
+@pub
+@terminating
+velocityAt : Velocity -> Tensor -> Float -> Tensor ! T.Torch
+velocityAt (Velocity.Policy flow guidance model labels) z t =
+  if guidance == 1.0 then Flow.velocity flow model z (T.to (Model.device model) (T.full (T.size z 0 :: Nil) t)) labels
+  else Flow.guided (Flow.withGuidance flow guidance) model z t labels
+velocityAt (Velocity.Gaussian mu tau s) z t =
+  let v = t * t * tau * tau + (1.0 - t) * (1.0 - t) * s * s in
+  T.addScalar mu (T.mulScalar ((t * tau * tau - (1.0 - t) * s * s) / v) (T.addScalar (0.0 - t * mu) z))
+velocityAt (Velocity.Scaled k) z t = T.mulScalar k z
+
+-- One SDE step: the next state, the mean and deviation it was drawn with,
+-- and its log-probability per item, as a sum and a mean over the item's
+-- values; and the density itself.
+@pub
+record Step = { next : Tensor, mean : Tensor, std : Float, logp : Tensor, logpMean : Tensor, density : Tensor }
+
+-- One SDE step from grid time `i` at `z`.
+@pub
+@terminating
+sdeStep : Sde -> Velocity -> Int -> Tensor -> Step ! T.Torch
+sdeStep sde velocity i z =
+  if False then sdeStep sde velocity i z else
+  let t = toFloat i / toFloat sde.sdeSteps in
+  let std = snd (stepScale sde i) in
+  let mean = stepMean sde i z (velocityAt velocity z t) in
+  let next = T.add mean (T.mulScalar std (Nn.randnOn (T.device z) (T.shape z))) in
+  let density = logDensity std next mean in
+  Step { next = next, mean = mean, std = std, logp = sumPerItem density, logpMean = meanPerItem density, density = density }
+
+-- --- the policy ------------------------------------------------------------------
+
+-- A step kept from a rollout: the state it started from, the state drawn,
+-- and the drawn state's log-probability (sum, per-pixel mean, and per patch).
+@pub
+record Kept = { z : Tensor, drawn : Tensor, keptStd : Float, keptLogp : Tensor, keptLogpMean : Tensor, patches : Tensor }
+
+@pub
+record Rollout = { final : Tensor, steps : Vector Kept }
+
+@terminating
+rolloutFrom : Sde -> Int -> Velocity -> Tensor -> Vector Kept -> Int -> (Tensor, Vector Kept) ! T.Torch
+rolloutFrom sde patch velocity z kept i =
+  if i >= sde.sdeSteps then (z, kept)
+  else
+    let k = T.scope (\(u : ()) ->
+          let s = sdeStep sde velocity i z in
+          Kept { z = z, drawn = T.keep (Step.next s), keptStd = Step.std s, keptLogp = T.keep (Step.logp s), keptLogpMean = T.keep (Step.logpMean s), patches = T.keep (perPatch patch (Step.density s)) })
+    in rolloutFrom sde patch velocity (Kept.drawn k) (V.pushBack kept k) (i + 1)
+
+-- A group of SDE trajectories, without gradients: every step, and the final
+-- images.
+@pub
+rollout : Sde -> Int -> Velocity -> Tensor -> Rollout ! T.Torch
+rollout sde patch velocity start = T.noGrad (\(u : ()) ->
+  let r = rolloutFrom sde patch velocity start V.empty 0 in
+  Rollout { final = fst r, steps = snd r })
+
+-- --- advantages, the surrogate and the KL -----------------------------------------
+
+groupAdvantages : Float -> Float -> List Float -> List Float
+groupAdvantages eps clip rs =
+  let n = toFloat (L.length rs) in
+  let mean = fsum rs / n in
+  let std = F.sqrt (fsum (L.map (\(r : Float) -> (r - mean) * (r - mean)) rs) / n) in
+  L.map (\(r : Float) -> Train.fmax (0.0 - clip) (Train.fmin clip ((r - mean) / (std + eps)))) rs
+
+-- Each reward's advantage within its group of `group` consecutive rewards:
+-- (r - mean) / (std + eps), std the group's population deviation, clipped to
+-- +-`clip`. A group whose rewards are all equal answers zeros.
+@pub
+@terminating
+advantages : Int -> Float -> Float -> List Float -> List Float
+advantages group eps clip rewards =
+  if L.length rewards < group or group <= 0 then Nil
+  else L.append (groupAdvantages eps clip (L.take (N.fromInt group) rewards)) (advantages group eps clip (L.drop (N.fromInt group) rewards))
+
+-- The elementwise larger of two tensors.
+maximum : Tensor -> Tensor -> Tensor ! T.Torch
+maximum a b = T.add b (T.relu (T.sub a b))
+
+-- PPO's clipped surrogate, to be minimized: the mean over the batch of
+-- max(-A r, -A clip(r, 1 - eps, 1 + eps)).
+@pub
+surrogate : Float -> Tensor -> Tensor -> Tensor ! T.Torch
+surrogate eps adv ratio =
+  let neg = T.neg adv in
+  T.mean (maximum (T.mul neg ratio) (T.mul neg (T.clamp (1.0 - eps) (1.0 + eps) ratio)))
+
+-- KL(N(a, std^2) || N(b, std^2)) per item, summed over its values: the two
+-- share a deviation, so it is ||a - b||^2 / (2 std^2).
+@pub
+gaussianKl : Float -> Tensor -> Tensor -> Tensor ! T.Torch
+gaussianKl std a b =
+  let d = T.sub a b in
+  T.mulScalar (1.0 / (2.0 * std * std)) (sumPerItem (T.mul d d))
+
+-- --- rewards --------------------------------------------------------------------
+
+-- A reward computed from images (batch, 3, h, w) in [-1, 1], one per image,
+-- and the threshold above which an image counts as meeting it.
+--
+-- - `brightness`: the mean of `channel` (0 red, 1 green, 2 blue, or -1 for
+--   all), in [0, 1]; `direction` "down" rewards 1 minus it instead.
+-- - `left_darker`: the right half's mean brightness minus the left half's,
+--   in [-1, 1]: the model must darken the left of its images.
+@pub
+data Scorer = Brightness Int Bool | LeftDarker
+
+@pub
+record Reward = { kind : String, threshold : Float, scorer : Scorer }
+
+@pub
+rewardOf : Json -> Reward ! {Abort, Exn String}
+rewardOf json =
+  let kind = J.textOr "left_darker" "kind" json in
+  let threshold = J.floatOr 0.05 "threshold" json in
+  if kind == "brightness" then Reward { kind = kind, threshold = threshold, scorer = Scorer.Brightness (J.intOr (0 - 1) "channel" json) (J.textOr "up" "direction" json == "down") }
+  else if kind == "left_darker" then Reward { kind = kind, threshold = threshold, scorer = Scorer.LeftDarker }
+  else throw ("rl: no reward named " ++ kind ++ " (brightness, left_darker)")
+
+unit : Tensor -> Tensor ! T.Torch
+unit x = T.mulScalar 0.5 (T.addScalar 1.0 x)
+
+-- Each image's reward.
+@pub
+scoreOf : Reward -> Tensor -> Tensor ! T.Torch
+scoreOf r images = case Reward.scorer r of
+  Scorer.Brightness channel down ->
+    let part = if channel < 0 then images else T.narrow 1 channel 1 images in
+    let m = meanPerItem (unit part) in
+    if down then T.addScalar 1.0 (T.neg m) else m
+  Scorer.LeftDarker ->
+    let w = T.size images 3 in
+    T.sub (meanPerItem (unit (T.narrow 3 (w / 2) (w / 2) images))) (meanPerItem (unit (T.narrow 3 0 (w / 2) images)))
+
+-- --- the loop -------------------------------------------------------------------
+
+@pub
+record Settings = {
+  rounds : Int, prompts : Int, group : Int, sdeStepCount : Int, rlNoiseLevel : Float, rlGuidance : Float,
+  rlLr : Float,
+  -- Rounds over which the learning rate rises linearly to `lr`, counted from
+  -- where this process started: Adam's first steps (and a resumed run's,
+  -- whose moments start afresh) move every weight by about `lr`, a shock to
+  -- a trained model.
+  rlWarmup : Int,
+  rlWeightDecay : Float, rlGradClip : Float, beta : Float, clipRange : Float, advClip : Float,
+  updates : Int, trainTimesteps : Int, pool : List Int, rlSeed : Int, rlLogEvery : Int,
+  evalEvery : Int, evalCount : Int, evalColumns : Int, rlCheckpointEvery : Int
+}
+
+@pub
+settingsOf : Json -> Settings ! Abort
+settingsOf json = Settings {
+  rounds = J.intOr 200 "steps" json,
+  prompts = J.intOr 4 "prompts" json,
+  group = J.intOr 8 "group" json,
+  sdeStepCount = J.intOr 10 "sde_steps" json,
+  rlNoiseLevel = J.floatOr 0.7 "noise_level" json,
+  rlGuidance = J.floatOr 1.0 "guidance" json,
+  rlLr = J.floatOr 0.0001 "lr" json,
+  rlWarmup = J.intOr 10 "warmup" json,
+  rlWeightDecay = J.floatOr 0.0 "weight_decay" json,
+  rlGradClip = J.floatOr 1.0 "grad_clip" json,
+  beta = J.floatOr 0.04 "beta" json,
+  clipRange = J.floatOr 0.0001 "clip_range" json,
+  advClip = J.floatOr 5.0 "adv_clip" json,
+  updates = J.intOr 2 "updates" json,
+  trainTimesteps = J.intOr 0 "train_timesteps" json,
+  pool = (if J.has "classes" json then V.toList (J.ints (J.field "classes" json)) else Nil),
+  rlSeed = J.intOr 0 "seed" json,
+  rlLogEvery = J.intOr 1 "log_every" json,
+  evalEvery = J.intOr 50 "eval_every" json,
+  evalCount = J.intOr 32 "eval_count" json,
+  evalColumns = J.intOr 8 "eval_columns" json,
+  rlCheckpointEvery = J.intOr 100 "checkpoint_every" json
+}
+
+-- The class count a checkpoint's class table holds (its rows less the null).
+@pub
+checkpointClasses : String -> String -> Int ! T.Torch
+checkpointClasses path prefix =
+  let w = T.openWeights path in
+  let n = T.scope (\(u : ()) -> T.size (T.weight w (prefix ++ "class.table")) 0) in
+  let c = T.closeWeights w in
+  n - 1
+
+log : String -> List (String, Json) -> () ! {Console, Fs, Abort}
+log dir fields =
+  let line = J.render (Json.jObject (V.fromList fields)) in
+  let u = putStrLn line in
+  St.ok (appendString (dir ++ "/rl.jsonl") (line ++ "\n"))
+
+jFloat : Float -> Json
+jFloat x = Json.Json.Float x
+
+-- `config` with `name`'s value replaced, or added.
+@pub
+withField : String -> Json -> Json -> Json
+withField name value config = case Json.asObject config of
+  Just fields -> Json.jObject (V.pushBack (V.filter (\(kv : (String, Json)) -> fst kv != name) fields) (name, value))
+  Nothing -> config
+
+hits : Float -> List Float -> List Float
+hits threshold rs = L.map (\(r : Float) -> if r > threshold then 1.0 else 0.0) rs
+
+-- The ODE samples of a fixed set of classes and noise, their rewards, and a
+-- grid of them at `path`.
+@terminating
+evaluate : Flow.Settings -> Model -> Reward -> List Int -> Int -> Int -> String -> (Float, Float) ! {T.Torch, Fs, Time, Abort}
+evaluate flow model reward labels columns seed path =
+  if False then evaluate flow model reward labels columns seed path else
+  T.scope (\(u : ()) ->
+    let s = T.manualSeed seed in
+    let images = Flow.sample flow model (T.to (Model.device model) (T.fromInts (L.length labels :: Nil) labels)) in
+    let rs = T.toFloats (T.to T.Cpu (scoreOf reward images)) in
+    let v = Images.savePng path columns images in
+    (meanOf rs, meanOf (hits (Reward.threshold reward) rs)))
+
+-- What one timestep of an update measured.
+@pub
+record Stats = { policy : Float, klPixel : Float, klTotal : Float, clipped : Float, ratioDev : Float }
+
+@pub
+record Update = { stats : List Stats, norm : Float }
+
+-- Everything an update needs.
+@pub
+record Round = {
+  rl : Settings, flow : Flow.Settings, sde : Sde, policyModel : Model, ref : Model, optimizer : Optimizer,
+  params : List Tensor, roll : Rollout, labels : Tensor, adv : Tensor
+}
+
+-- The KL to the reference at one step: per pixel, and summed.
+@terminating
+klAt : Round -> Int -> Tensor -> Tensor -> Kept -> Tensor -> (Tensor, Tensor) ! T.Torch
+klAt r i z labelsHere s mean =
+  if False then klAt r i z labelsHere s mean else
+  if Settings.beta (Round.rl r) > 0.0 then
+    let t = toFloat i / toFloat (Sde.sdeSteps (Round.sde r)) in
+    let refMean = T.noGrad (\(u : ()) -> stepMean (Round.sde r) i z (velocityAt (Velocity.Policy (Round.flow r) (Settings.rlGuidance (Round.rl r)) (Round.ref r) labelsHere) z t)) in
+    let total = gaussianKl (Kept.keptStd s) mean refMean in
+    (T.mulScalar (1.0 / toFloat (T.numel z / T.size z 0)) total, total)
+  else (T.to (T.device z) (T.zeros (1 :: Nil)), T.to (T.device z) (T.zeros (1 :: Nil)))
+
+-- The loss of one timestep, its gradient accumulated, and what it measured.
+@terminating
+timestep : Round -> Tensor -> Float -> Int -> Stats ! T.Torch
+timestep r rows count i =
+  if False then timestep r rows count i else
+  T.scope (\(u : ()) ->
+    let rl = Round.rl r in
+    let s = case V.get (Rollout.steps (Round.roll r)) i of
+          Just s -> s
+          Nothing -> throw ("rl: no step " ++ S.fromInt i)
+    in
+    let labelsHere = T.indexSelect 0 rows (Round.labels r) in
+    let z = T.indexSelect 0 rows (Kept.z s) in
+    let next = T.indexSelect 0 rows (Kept.drawn s) in
+    let t = toFloat i / toFloat (Sde.sdeSteps (Round.sde r)) in
+    let mean = stepMean (Round.sde r) i z (velocityAt (Velocity.Policy (Round.flow r) (Settings.rlGuidance rl) (Round.policyModel r) labelsHere) z t) in
+    let logpMean = meanPerItem (logDensity (Kept.keptStd s) next mean) in
+    let ratio = T.exp (T.sub logpMean (T.indexSelect 0 rows (Kept.keptLogpMean s))) in
+    let policyLoss = surrogate (Settings.clipRange rl) (T.indexSelect 0 rows (Round.adv r)) ratio in
+    let kl = klAt r i z labelsHere s mean in
+    let loss = T.add policyLoss (T.mulScalar (Settings.beta rl) (T.mean (fst kl))) in
+    let b = T.backward (T.mulScalar (1.0 / count) loss) in
+    let rs = T.toFloats (T.detach ratio) in
+    Stats {
+      policy = T.item policyLoss,
+      klPixel = T.item (T.mean (fst kl)),
+      klTotal = T.item (T.mean (snd kl)),
+      clipped = meanOf (L.map (\(x : Float) -> if F.abs (x - 1.0) > Settings.clipRange rl then 1.0 else 0.0) rs),
+      ratioDev = meanOf (L.map (\(x : Float) -> F.abs (x - 1.0)) rs)
+    })
+
+timesteps : Round -> Tensor -> Float -> List Int -> List Stats ! T.Torch
+timesteps r rows count Nil = Nil
+timesteps r rows count (i :: rest) = let s = timestep r rows count i in s :: timesteps r rows count rest
+
+-- One update: the clipped surrogate and KL over the trajectories `rows` (an
+-- `Int64` index into the round's batch) at the grid times `times`, gradients
+-- accumulated, then one optimizer step. Answers its statistics.
+@pub
+@terminating
+update : Round -> Tensor -> List Int -> Update ! T.Torch
+update r rows times =
+  if False then update r rows times else
+  let z = T.zeroGrads (Round.optimizer r) in
+  let stats = timesteps r rows (toFloat (L.length times)) times in
+  let norm = if Settings.rlGradClip (Round.rl r) > 0.0 then Nn.clipGradNorm (Settings.rlGradClip (Round.rl r)) (Round.params r) else 0.0 in
+  let s = T.step (Round.optimizer r) in
+  Update { stats = stats, norm = norm }
+
+-- The run, as every round sees it.
+record Run = {
+  name : String, dir : String, rlSettings : Settings, runFlow : Flow.Settings, runSde : Sde, reward : Reward,
+  device : Device, modelConfig : Config, policy : Model, reference : Model, runOptimizer : Optimizer,
+  runParams : List Tensor, classPool : List Int, evalLabels : List Int, trainTimes : Int, updateCount : Int,
+  start : Int, began : Int
+}
+
+@terminating
+evalAt : Run -> Int -> String -> () ! {T.Torch, Console, Fs, Time, Abort}
+evalAt run step label =
+  if False then evalAt run step label else
+  let rl = Run.rlSettings run in
+  let path = Run.dir run ++ "/samples/" ++ label ++ ".png" in
+  let e = evaluate (Run.runFlow run) (Run.policy run) (Run.reward run) (Run.evalLabels run) (Settings.evalColumns rl) (Settings.rlSeed rl + 7) path in
+  log (Run.dir run) (("step", Json.jInt step) :: ("eval_reward", jFloat (fst e)) :: ("eval_success", jFloat (snd e)) :: ("grid", Json.jString path) :: Nil)
+
+repeated : Int -> Int -> List Int
+repeated n x = V.toList (V.replicate n x)
+
+-- The updates of a round, each on its share of the shuffled trajectories.
+@terminating
+updatesFrom : Run -> Round -> Tensor -> Int -> Int -> List Update ! T.Torch
+updatesFrom run r order share u =
+  if u >= Run.updateCount run then Nil
+  else
+    let rows = T.narrow 0 (u * share) share order in
+    let times = L.take (N.fromInt (Run.trainTimes run)) (T.toInts (T.topkIndices (Sde.sdeSteps (Run.runSde run)) 0 (T.rand (Sde.sdeSteps (Run.runSde run) :: Nil)))) in
+    let one = update r rows times in
+    one :: updatesFrom run r order share (u + 1)
+
+allStats : List Update -> List Stats
+allStats us = L.concatMap (\(x : Update) -> Update.stats x) us
+
+-- One round's sampling, scoring and updates; its log line, when one is due.
+@terminating
+roundIn : Run -> Int -> Float -> () ! {T.Torch, Console, Fs, Time, Abort}
+roundIn run done lrNow =
+  if False then roundIn run done lrNow else
+  T.scope (\(u : ()) ->
+    let rl = Run.rlSettings run in
+    let roundStart = now () in
+    let batch = Settings.prompts rl * Settings.group rl in
+    let config = Run.modelConfig run in
+    -- Prompts drawn from the pool, each repeated `group` times.
+    let picks = T.toInts (T.cast T.Int64 (T.mulScalar (toFloat (L.length (Run.classPool run))) (T.rand (Settings.prompts rl :: Nil)))) in
+    let labelList = L.concatMap (\(p : Int) -> repeated (Settings.group rl) (V.getOr 0 (V.fromList (Run.classPool run)) p)) picks in
+    let labels = T.to (Run.device run) (T.fromInts (batch :: Nil) labelList) in
+    let size = Config.imageSize config in
+    let startNoise = T.mulScalar (Flow.Settings.noiseScale (Run.runFlow run)) (Nn.randnOn (Run.device run) (batch :: Config.channels config :: size :: size :: Nil)) in
+    let roll = rollout (Run.runSde run) (Config.patch config) (Velocity.Policy (Run.runFlow run) (Settings.rlGuidance rl) (Run.policy run) labels) startNoise in
+    let rewards = T.toFloats (T.to T.Cpu (scoreOf (Run.reward run) (Rollout.final roll))) in
+    let adv = T.to (Run.device run) (T.fromFloats (batch :: Nil) (advantages (Settings.group rl) 0.0001 (Settings.advClip rl) rewards)) in
+    let sampled = now () in
+    -- Shuffle the trajectories, then one share per update.
+    let order = T.to (Run.device run) (T.topkIndices batch 0 (T.rand (batch :: Nil))) in
+    let r = Round {
+          rl = rl, flow = Run.runFlow run, sde = Run.runSde run, policyModel = Run.policy run, ref = Run.reference run,
+          optimizer = Run.runOptimizer run, params = Run.runParams run, roll = roll, labels = labels, adv = adv
+        }
+    in
+    let results = updatesFrom run r order (batch / Run.updateCount run) 0 in
+    let all = allStats results in
+    let firstOnly = allStats (L.take (N.fromInt 1) results) in
+    let laterOnly = allStats (L.drop (N.fromInt 1) results) in
+    let rMean = meanOf rewards in
+    let rStd = F.sqrt (meanOf (L.map (\(x : Float) -> (x - rMean) * (x - rMean)) rewards)) in
+    let t = now () in
+    if done % Settings.rlLogEvery rl == 0 or done == Settings.rounds rl then
+      log (Run.dir run) (
+        ("step", Json.jInt done) :: ("reward_mean", jFloat rMean) :: ("reward_std", jFloat rStd)
+          :: ("success", jFloat (meanOf (hits (Reward.threshold (Run.reward run)) rewards)))
+          :: ("policy_loss", jFloat (meanOf (L.map (\(s : Stats) -> Stats.policy s) all)))
+          :: ("kl", jFloat (meanOf (L.map (\(s : Stats) -> Stats.klPixel s) all)))
+          :: ("kl_sum", jFloat (meanOf (L.map (\(s : Stats) -> Stats.klTotal s) all)))
+          :: ("clip_frac", jFloat (meanOf (L.map (\(s : Stats) -> Stats.clipped s) laterOnly)))
+          :: ("ratio_dev", jFloat (meanOf (L.map (\(s : Stats) -> Stats.ratioDev s) laterOnly)))
+          :: ("ratio_dev_first", jFloat (meanOf (L.map (\(s : Stats) -> Stats.ratioDev s) firstOnly)))
+          :: ("grad_norm", jFloat (meanOf (L.map (\(x : Update) -> Update.norm x) results)))
+          :: ("lr", jFloat lrNow)
+          :: ("sample_sec", jFloat (toFloat (sampled - roundStart) / 1000.0))
+          :: ("train_sec", jFloat (toFloat (t - sampled) / 1000.0))
+          :: ("elapsed_sec", jFloat (toFloat (t - Run.began run) / 1000.0)) :: Nil)
+    else ())
+
+-- Rounds `k` up to the last.
+@terminating
+rounds : Run -> Int -> () ! {T.Torch, Console, Fs, Time, Abort}
+rounds run k =
+  let rl = Run.rlSettings run in
+  if k >= Settings.rounds rl then ()
+  else
+    let done = k + 1 in
+    let s = T.manualSeed (Settings.rlSeed rl * 1000003 + k) in
+    let lrNow = if Settings.rlWarmup rl > 0 then Settings.rlLr rl * Train.fmin 1.0 (toFloat (done - Run.start run) / toFloat (Settings.rlWarmup rl)) else Settings.rlLr rl in
+    let a = T.setLearningRate (Run.runOptimizer run) lrNow in
+    let b = roundIn run done lrNow in
+    let c = if done % Settings.evalEvery rl == 0 and done != Settings.rounds rl then evalAt run done ("step-" ++ Train.padded done) else () in
+    let d = if done % Settings.rlCheckpointEvery rl == 0 or done == Settings.rounds rl then Train.saveCheckpoint (Run.dir run) done (Run.policy run) (Run.policy run) else () in
+    rounds run done
+
+evalLabelsOf : List Int -> Int -> List Int
+evalLabelsOf pool count =
+  let p = V.fromList pool in
+  V.toList (V.map (\(i : Int) -> V.getOr 0 p (i * V.length p / count)) (V.range 0 count))
+
+-- The run, in a scope of the binding.
+@terminating
+rlIn : Json -> Json -> String -> String -> String -> Settings -> Reward -> Flow.Settings -> Sde -> () ! {T.Torch, Console, Fs, Time, Abort}
+rlIn config baseConfig name dir baseDir rl reward flow sde =
+  if False then rlIn config baseConfig name dir baseDir rl reward flow sde else
+  let device = Train.deviceOf (J.textOr "auto" "device" config) in
+  let u = if device == T.Cuda then T.setFloat32MatmulPrecision "high" else () in
+  let basePath = Train.checkpointPath baseDir in
+  let classes = checkpointClasses basePath "ema." in
+  let base = Dit.configOf (J.field "model" baseConfig) in
+  let modelConfig = { base | classes = classes } in
+  let fresh = Dit.create modelConfig device in
+  let resumed = exists (Train.checkpointPath dir) in
+  let start = if resumed then Train.checkpointStep (Train.checkpointPath dir) else 0 in
+  -- The base's EMA weights are both the starting policy and the frozen
+  -- reference.
+  let policy = if resumed then Train.loadWeights (Train.checkpointPath dir) "model." True fresh else Train.loadWeights basePath "ema." True fresh in
+  let ref = Train.loadWeights basePath "ema." False fresh in
+  let params = L.map snd (Dit.parameters policy) in
+  let optimizer = T.adamw (Settings.rlLr rl) (Settings.rlWeightDecay rl) params in
+  let pool = case Settings.pool rl of { Nil -> V.toList (V.range 0 classes); p -> p } in
+  let trainTimes = if Settings.trainTimesteps rl <= 0 then Sde.sdeSteps sde else min (Sde.sdeSteps sde) (Settings.trainTimesteps rl) in
+  let resuming = if resumed then ", resuming at step " ++ S.fromInt start else "" in
+  let v = putStrLn (S.concatAll (
+        name :: ": RL from " :: baseDir :: " (" :: S.fromInt (Dit.parameterCount policy) :: " parameters, " :: S.fromInt classes :: " classes) on " :: Train.deviceName device
+          :: "; reward " :: Reward.kind reward :: ", " :: S.fromInt (Settings.prompts rl) :: " prompts x " :: S.fromInt (Settings.group rl) :: ", " :: S.fromInt (Sde.sdeSteps sde)
+          :: " SDE steps (a = ${Sde.noiseLevel sde}), guidance ${Settings.rlGuidance rl}" :: resuming :: Nil))
+  in
+  let run = Run {
+        name = name, dir = dir, rlSettings = rl, runFlow = flow, runSde = sde, reward = reward, device = device, modelConfig = modelConfig,
+        policy = policy, reference = ref, runOptimizer = optimizer, runParams = params, classPool = pool,
+        evalLabels = evalLabelsOf pool (Settings.evalCount rl), trainTimes = trainTimes, updateCount = max 1 (Settings.updates rl),
+        start = start, began = now ()
+      }
+  in
+  let w = if start == 0 then evalAt run 0 "before" else () in
+  let x = rounds run start in
+  let y = evalAt run (Settings.rounds rl) "after" in
+  let z = T.freeOptimizer optimizer in
+  putStrLn (name ++ ": RL done at step " ++ S.fromInt (Settings.rounds rl) ++ "; grids in " ++ dir ++ "/samples, log in " ++ dir ++ "/rl.jsonl")
+
+-- The `rl` command.
+@pub
+@terminating
+rl : String -> () ! {Console, Process, Fs, Time, Abort, Exn String}
+rl configPath =
+  if False then rl configPath else
+  let config = J.load configPath in
+  let name = J.text (J.field "name" config) in
+  let dir = Train.runDir name in
+  let baseDir = J.text (J.field "base" config) in
+  let baseConfig = J.load (baseDir ++ "/config.json") in
+  let rlSettings = settingsOf (J.field "rl" config) in
+  let reward = rewardOf (J.field "reward" (J.field "rl" config)) in
+  let flow = Flow.settingsOf (if J.has "flow" baseConfig then J.field "flow" baseConfig else J.parse "{}") in
+  let sde = sdeOf (Settings.sdeStepCount rlSettings) (Settings.rlNoiseLevel rlSettings) (Flow.Settings.noiseScale flow) in
+  -- The run's own config is the base's, with this run's name, base and `rl`,
+  -- so `sample` and `train`'s tools read it as any run.
+  let merged = withField "rl" (J.field "rl" config) (withField "device" (J.field "device" config) (withField "base" (Json.jString baseDir) (withField "name" (Json.jString name) baseConfig))) in
+  let u = St.ok (createDirAll (dir ++ "/samples")) in
+  let v = St.ok (writeString (dir ++ "/config.json") (J.renderIndented merged)) in
+  T.run (\(w : ()) -> T.scope (\(x : ()) -> rlIn config baseConfig name dir baseDir rlSettings reward flow sde))
+
+-- --- tests -----------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+use Std.Exn (toResult)
+
+torch : {a : Type} -> ((u : ()) -> a ! T.Torch) -> Result String a ! Process
+torch body = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope body))
+
+near : Float -> Float -> Float -> Bool
+near tolerance a b = F.abs (a - b) <= tolerance
+
+li : List Int -> List Int
+li xs = xs
+
+lf : List Float -> List Float
+lf xs = xs
+
+meanAndVariance : Tensor -> (Float, Float) ! T.Torch
+meanAndVariance x =
+  let m = T.item (T.mean x) in
+  (m, T.item (T.mean (T.mul (T.addScalar (0.0 - m) x) (T.addScalar (0.0 - m) x))))
+
+eulerAt : Tensor -> Tensor -> Int -> (Bool, Bool) ! T.Torch
+eulerAt z v i =
+  let small = sdeOf 10 0.00001 1.0 in
+  (T.allclose 0.00001 (stepMean small i z v) (T.add z (T.mulScalar 0.1 v)), snd (stepScale small i) < 0.0001)
+
+@test
+withoutNoiseTheStepIsEulers : () -> () ! {Test, Process}
+withoutNoiseTheStepIsEulers () =
+  -- (a): as a -> 0 the SDE's mean is the ODE's Euler step z + dt v, and its
+  -- deviation vanishes, at every grid time, the first included.
+  let got = torch (\(u : ()) ->
+        let z = T.randn (li #[2, 3, 8, 8]) in
+        let v = T.randn (li #[2, 3, 8, 8]) in
+        eulerAt z v 0 :: eulerAt z v 1 :: eulerAt z v 5 :: eulerAt z v 9 :: Nil)
+  in assertEq got (Ok ((True, True) :: (True, True) :: (True, True) :: (True, True) :: Nil)) "Euler's step, with no noise"
+
+-- The state after `n` SDE steps from `i`, and the mean and variance after
+-- step 99.
+@terminating
+marginals : Sde -> Tensor -> Int -> (Float, Float) -> (Tensor, (Float, Float)) ! T.Torch
+marginals sde z i mid =
+  if i >= Sde.sdeSteps sde then (z, mid)
+  else
+    let next = T.scope (\(u : ()) -> T.keep (Step.next (sdeStep sde (Velocity.Gaussian 0.6 0.3 1.0) i z))) in
+    marginals sde next (i + 1) (if i == 99 then meanAndVariance next else mid)
+
+landsOnTheMarginals : Float -> Bool ! {T.Torch, Console}
+landsOnTheMarginals a =
+  let r = marginals (sdeOf 200 a 1.0) (T.randn (li #[100000])) 0 (0.0, 0.0) in
+  let mid = snd r in
+  let final = meanAndVariance (fst r) in
+  let u = putStrLn ("a = ${a}: t = 0.5 mean ${fst mid} var ${snd mid}; t = 1 mean ${fst final} var ${snd final}") in
+  near 0.01 (fst mid) 0.3 and near (0.05 * 0.2725) (snd mid) 0.2725 and near 0.01 (fst final) 0.6 and near (0.05 * 0.09) (snd final) 0.09
+
+@test
+theSdeKeepsTheOdesMarginals : () -> () ! {Test, Process, Console}
+theSdeKeepsTheOdesMarginals () =
+  -- (b): data N(0.6, 0.3^2), whose exact velocity is known; 100,000
+  -- trajectories of 200 steps. At t = 0.5 the marginal is N(0.3, 0.2725) and
+  -- at t = 1 N(0.6, 0.09); the SDE (a = 0.7) and the ODE (a = 0) land on them.
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let s = T.manualSeed 3 in
+        landsOnTheMarginals 0.0 :: landsOnTheMarginals 0.7 :: Nil)))
+  in assertEq got (Ok (True :: True :: Nil)) "the ODE's marginals at t = 0.5 and t = 1"
+
+-- The log-density of item `item` (of 192 values), written out value by value.
+direct : List Float -> List Float -> Float -> Int -> Float
+direct xs ms std item =
+  let x = V.fromList xs in
+  let m = V.fromList ms in
+  fsum (V.toList (V.map (\(j : Int) ->
+    let d = V.getOr 0.0 x j - V.getOr 0.0 m j in
+    0.0 - d * d / (2.0 * std * std) - F.ln std - 0.5 * F.ln (2.0 * F.pi)) (V.range (item * 192) ((item + 1) * 192))))
+
+@test
+aStepsLogProbabilityIsTheGaussians : () -> () ! {Test, Process}
+aStepsLogProbabilityIsTheGaussians () =
+  -- (c): a step's log-probability against the density written out value by
+  -- value, and per patch against the total.
+  let got = torch (\(u : ()) ->
+        let m = T.manualSeed 5 in
+        let s = sdeStep (sdeOf 10 0.7 1.0) (Velocity.Scaled 0.5) 3 (T.randn (li #[2, 3, 8, 8])) in
+        let xs = T.toFloats (Step.next s) in
+        let ms = T.toFloats (Step.mean s) in
+        let total = V.fromList (T.toFloats (Step.logp s)) in
+        let patches = perPatch 4 (Step.density s) in
+        (near 0.01 (V.getOr 0.0 total 0) (direct xs ms (Step.std s) 0) and near 0.01 (V.getOr 0.0 total 1) (direct xs ms (Step.std s) 1),
+         T.shape patches, T.allclose 0.01 (sumPerItem patches) (Step.logp s), T.allclose 0.00001 (T.mulScalar 192.0 (Step.logpMean s)) (Step.logp s)))
+  in assertEq got (Ok (True, li #[2, 2, 2], True, True)) "the density written out, and its patches add up"
+
+@test
+advantagesAreNormalizedPerGroup : () -> () ! Test
+advantagesAreNormalizedPerGroup () =
+  let adv = advantages 4 0.0001 5.0 (lf #[1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0, 0.0, 0.0, 0.0, 100.0]) in
+  let std = F.sqrt 1.25 + 0.0001 in
+  let expected = lf #[0.0 - 1.5 / std, 0.0 - 0.5 / std, 0.5 / std, 1.5 / std, 0.0, 0.0, 0.0, 0.0] in
+  let u = assertTrue (L.all (\(p : (Float, Float)) -> near 0.000001 (fst p) (snd p)) (L.zip (L.take (N.fromInt 8) adv) expected)) "(r - mean) / std per group, zeros for a tied group" in
+  -- The outlier's group: (100 - 25) / 43.3 = 1.73, and the others -0.577.
+  let last = V.fromList (L.drop (N.fromInt 8) adv) in
+  assertTrue (near 0.0001 (V.getOr 0.0 last 3) (75.0 / F.sqrt 1875.0) and near 0.0001 (V.getOr 0.0 last 0) (0.0 - 25.0 / F.sqrt 1875.0)) "an outlier's group"
+
+@test
+advantagesAreClipped : () -> () ! Test
+advantagesAreClipped () =
+  assertEq (L.map (\(a : Float) -> F.abs a <= 1.0) (advantages 8 0.0001 1.0 (lf #[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0]))) (V.toList (V.replicate 8 True)) "clipped to +-1"
+
+@test
+theKlOfEqualDeviationsIsTheMeansDistance : () -> () ! {Test, Process}
+theKlOfEqualDeviationsIsTheMeansDistance () =
+  -- Against a Monte Carlo estimate, E_p[log p - log q] over 200,000 draws.
+  let got = torch (\(u : ()) ->
+        let m = T.manualSeed 11 in
+        let std = 0.3 in
+        let a = T.fromFloats (li #[1, 4]) (lf #[0.1, 0.0 - 0.2, 0.3, 0.0]) in
+        let b = T.fromFloats (li #[1, 4]) (lf #[0.0, 0.1, 0.2, 0.05]) in
+        let formula = T.item (gaussianKl std a b) in
+        let draws = T.add a (T.mulScalar std (T.randn (li #[200000, 4]))) in
+        let estimate = T.item (T.mean (sumPerItem (T.sub (logDensity std draws a) (logDensity std draws b)))) in
+        let closed = (0.01 + 0.09 + 0.01 + 0.0025) / (2.0 * 0.09) in
+        (near 0.00001 formula closed, near 0.01 estimate closed))
+  in assertEq got (Ok (True, True)) "||a - b||^2 / (2 std^2), and the sampled KL agrees"
+
+@test
+theSurrogateClipsTheRatio : () -> () ! {Test, Process}
+theSurrogateClipsTheRatio () =
+  -- With eps = 0.1: a positive advantage stops gaining past 1.1, a negative
+  -- one below 0.9; inside the range the gradient is -A / n.
+  let got = torch (\(u : ()) ->
+        let adv = T.fromFloats (li #[4]) (lf #[1.0, 1.0, 0.0 - 1.0, 0.0 - 1.0]) in
+        let ratio = T.requireGrad (T.fromFloats (li #[4]) (lf #[1.05, 1.3, 0.95, 0.7])) in
+        let loss = surrogate 0.1 adv ratio in
+        let b = T.backward loss in
+        let grad = case T.grad ratio of { Just g -> T.toFloats g; Nothing -> Nil } in
+        let g = V.fromList grad in
+        -- Losses: -1.05, -1.1 (clipped), 0.95, 0.9 (clipped); mean -0.075.
+        (near 0.00001 (T.item loss) (0.0 - 0.075), L.map (\(x : Float) -> near 0.00001 x 0.0) grad, near 0.00001 (V.getOr 0.0 g 0) (0.0 - 0.25), near 0.00001 (V.getOr 0.0 g 2) 0.25))
+  in assertEq got (Ok (True, False :: True :: False :: True :: Nil, True, True)) "clipped terms carry no gradient"
+
+@test
+rewardsReadTheImage : () -> () ! {Test, Process, Abort}
+rewardsReadTheImage () =
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let image = T.cat 3 (T.full (li #[1, 3, 4, 2]) (0.0 - 1.0) :: T.full (li #[1, 3, 4, 2]) 1.0 :: Nil) in
+        let darker = rewardOf (J.parse "{\"kind\": \"left_darker\"}") in
+        let bright = rewardOf (J.parse "{\"kind\": \"brightness\"}") in
+        let red = rewardOf (J.parse "{\"kind\": \"brightness\", \"channel\": 0, \"direction\": \"down\"}") in
+        (T.toFloats (scoreOf darker image), T.toFloats (scoreOf bright image), T.toFloats (scoreOf red (T.full (li #[1, 3, 2, 2]) 0.5))))))
+  in assertEq got (Ok (lf #[1.0], lf #[0.5], lf #[0.25])) "black left and white right; a light red is 0.75 red"
+
+@test
+aRolloutKeepsEveryStep : () -> () ! {Test, Process, Abort}
+aRolloutKeepsEveryStep () =
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let model = Dit.create (Flow.tiny ()) T.Cpu in
+        let flow = Flow.settingsOf (J.parse "{}") in
+        let labels = T.fromInts (li #[2]) (li #[0, 1]) in
+        let roll = rollout (sdeOf 4 0.7 1.0) 4 (Velocity.Policy flow 2.0 model labels) (T.randn (li #[2, 3, 8, 8])) in
+        let s = case V.get (Rollout.steps roll) 3 of
+              Just s -> s
+              Nothing -> throw "no step"
+        in
+        (V.length (Rollout.steps roll), T.shape (Rollout.final roll), T.shape (Kept.patches s), T.shape (Kept.keptLogp s), T.requiresGrad (Kept.drawn s)))))
+  in assertEq got (Ok (4, li #[2, 3, 8, 8], li #[2, 2, 2], li #[2], False)) "four steps of two images"
+
+-- The step log-probabilities of a rollout's trajectories under `model`,
+-- summed over the steps from `i`: (batch).
+@terminating
+trajectoryLogp : Flow.Settings -> Sde -> Model -> Tensor -> List Kept -> Int -> Tensor -> Tensor ! T.Torch
+trajectoryLogp flow sde model labels Nil i acc = acc
+trajectoryLogp flow sde model labels (s :: rest) i acc =
+  let t = toFloat i / toFloat (Sde.sdeSteps sde) in
+  let mean = stepMean sde i (Kept.z s) (velocityAt (Velocity.Policy flow 1.0 model labels) (Kept.z s) t) in
+  trajectoryLogp flow sde model labels rest (i + 1) (T.add acc (sumPerItem (logDensity (Kept.keptStd s) (Kept.drawn s) mean)))
+
+nudge : List (String, Tensor) -> () ! T.Torch
+nudge Nil = ()
+nudge ((_, p) :: rest) = let u = T.addInPlace 0.01 (T.randn (T.shape p)) p in nudge rest
+
+@test
+anUpdateRaisesTheBetterTrajectories : () -> () ! {Test, Process, Abort, Console}
+anUpdateRaisesTheBetterTrajectories () =
+  -- One group of four: the first trajectory's advantage +1, the second's -1.
+  -- After one update (no clipping, no KL) the first is likelier than it
+  -- was and the second less likely.
+  let got = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope (\(w : ()) ->
+        let m = T.manualSeed 2 in
+        let policy = Dit.create (Flow.tiny ()) T.Cpu in
+        -- A fresh model's zero gates pass gradient to the output layer only;
+        -- give it a little of everything so the test is not that special case.
+        let n = nudge (Dit.parameters policy) in
+        let ref = Dit.copy policy in
+        let flow = Flow.settingsOf (J.parse "{}") in
+        let sde = sdeOf 4 0.7 1.0 in
+        let labels = T.fromInts (li #[4]) (li #[1, 1, 1, 1]) in
+        let roll = rollout sde 4 (Velocity.Policy flow 1.0 policy labels) (T.randn (li #[4, 3, 8, 8])) in
+        let before = V.fromList (T.toFloats (T.noGrad (\(x : ()) -> trajectoryLogp flow sde policy labels (V.toList (Rollout.steps roll)) 0 (T.zeros (li #[4]))))) in
+        let params = L.map snd (Dit.parameters policy) in
+        let optimizer = T.adamw 0.001 0.0 params in
+        let settings = settingsOf (J.parse "{\"guidance\": 1.0, \"clip_range\": 10.0, \"beta\": 0.0, \"grad_clip\": 0.0}") in
+        let adv = T.fromFloats (li #[4]) (lf #[1.0, 0.0 - 1.0, 0.0, 0.0]) in
+        let r = Round { rl = settings, flow = flow, sde = sde, policyModel = policy, ref = ref, optimizer = optimizer, params = params, roll = roll, labels = labels, adv = adv } in
+        let result = update r (T.arange 0 4) (li #[0, 1, 2, 3]) in
+        let after = V.fromList (T.toFloats (T.noGrad (\(x : ()) -> trajectoryLogp flow sde policy labels (V.toList (Rollout.steps roll)) 0 (T.zeros (li #[4]))))) in
+        let f = T.freeOptimizer optimizer in
+        let change0 = V.getOr 0.0 after 0 - V.getOr 0.0 before 0 in
+        let change1 = V.getOr 0.0 after 1 - V.getOr 0.0 before 1 in
+        let dev = meanOf (L.map (\(s : Stats) -> Stats.ratioDev s) (Update.stats result)) in
+        let p = putStrLn ("log-probability changes: ${change0} ${change1}; first-update ratio deviation ${dev}") in
+        (change0 > 0.0, change1 < 0.0, dev < 0.000001))))
+  in assertEq got (Ok (True, True, True)) "the advantaged trajectory gains, the other loses, and the first ratio is 1"

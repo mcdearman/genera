@@ -6,6 +6,7 @@
 --
 --   idyll run . -- collect configs/collect-openimages.json   build the photo dataset
 --   idyll run . -- train configs/dit-s-64.json               train, or resume
+--   idyll run . -- rl configs/rl-cpu.json                    GRPO from a trained run, or resume
 --   idyll run . -- sample <run dir> <count> [class...]       images from a trained run
 --   idyll run . -- classes <dataset dir>                     the classes a dataset has
 --   idyll run . -- edit-tasks <dataset dir> <out dir> <count> [seed]
@@ -22,6 +23,7 @@ use Bpe as Bpe
 use Collect as Collect
 use Server as Server
 use Train as Train
+use Grpo as Grpo
 use EditTasks as EditTasks
 use Data as Data
 use Data (DataClass, Info)
@@ -29,12 +31,12 @@ use Std.Exn (Exn, toResult)
 use Sys as Sys
 
 usage : String
-usage = "usage: idyll run . -- collect <config.json> | train <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | edit-tasks <dataset dir> <out dir> <count> [seed] | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text>"
+usage = "usage: idyll run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | edit-tasks <dataset dir> <out dir> <count> [seed] | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text>"
 
 -- The commands that still run through Meadow.
 onMeadow : List String
 onMeadow = #[
-  "rl", "generate", "edit", "captions",
+  "generate", "edit", "captions",
   "tokenize", "latents", "train-t2i", "t2i", "t2i-params", "text-model", "text-check"
 ]
 
@@ -60,6 +62,7 @@ command args =
   let name = V.getOr "" args 0 in
   if name == "collect" then Collect.collect (V.getOr "" args 1)
   else if name == "edit-tasks" then EditTasks.command (V.toList (V.drop args 1))
+  else if name == "rl" then Grpo.rl (V.getOr "" args 1)
   else if name == "train" then Train.train (V.getOr "" args 1)
   else if name == "sample" then Train.sample (V.getOr "" args 1) (case S.toInt (V.getOr "" args 2) of { Just n -> n; Nothing -> 16 }) (V.toList (V.drop args 3))
   else if name == "classes" then V.forEach classLine (Info.classes (Data.describe (V.getOr "" args 1)))

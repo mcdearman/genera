@@ -7,6 +7,8 @@ use Std.Json as Json
 use Std.Json (Json)
 use Std.Collections.Vector as V
 use Std.Collections.Vector (Vector)
+use Std.Tuple (fst, snd)
+use Std.String as S
 
 @pub
 parse : String -> Json ! Abort
@@ -91,6 +93,56 @@ boolOr fallback name json = case Json.get name json of
   Just v -> bool v
   Nothing -> fallback
 
+-- --- writing -----------------------------------------------------------------
+--
+-- JSON as Meadow's `Std.Json` writes it. Idyll's `render` writes a float with
+-- six decimals and gets a negative one wrong (-0.25 as "-1.750000"), so
+-- Genera writes its own until that is fixed upstream (docs/idyll-port.md):
+-- a float as the runtime shows it (the shortest text that reads back as it,
+-- "null" when it is not finite), compact (`render`) or two spaces a level
+-- (`renderIndented`).
+
+use Std.Num.Float as F
+use Std.Collections.List as L
+
+floatText : Float -> String
+floatText x = if F.isFinite x then "${x}" else "null"
+
+atom : Json -> String
+atom (Json.Json.Null) = "null"
+atom (Json.Json.Bool b) = if b then "true" else "false"
+atom (Json.Json.Int n) = S.fromInt n
+atom (Json.Json.Float x) = floatText x
+atom (Json.Json.String t) = Json.quote t
+atom other = ""
+
+-- `v` on one line, with no spaces.
+@pub
+@terminating
+render : Json -> String
+render (Json.Json.Array xs) = "[" ++ S.join "," (L.map render (V.toList xs)) ++ "]"
+render (Json.Json.Object fs) = "{" ++ S.join "," (L.map (\(kv : (String, Json)) -> Json.quote (fst kv) ++ ":" ++ render (snd kv)) (V.toList fs)) ++ "}"
+render v = atom v
+
+pad : Int -> String
+pad depth = S.concatAll (L.map (\(i : Int) -> "  ") (V.toList (V.range 0 depth)))
+
+-- `v` with each item and member on a line of its own, two spaces a level.
+@pub
+@terminating
+laid : Int -> Json -> String
+laid depth (Json.Json.Array xs) =
+  if V.isEmpty xs then "[]"
+  else "[\n" ++ S.join ",\n" (L.map (\(x : Json) -> pad (depth + 1) ++ laid (depth + 1) x) (V.toList xs)) ++ "\n" ++ pad depth ++ "]"
+laid depth (Json.Json.Object fs) =
+  if V.isEmpty fs then "{}"
+  else "{\n" ++ S.join ",\n" (L.map (\(kv : (String, Json)) -> pad (depth + 1) ++ Json.quote (fst kv) ++ ": " ++ laid (depth + 1) (snd kv)) (V.toList fs)) ++ "\n" ++ pad depth ++ "}"
+laid depth v = atom v
+
+@pub
+renderIndented : Json -> String
+renderIndented v = laid 0 v
+
 -- --- tests -------------------------------------------------------------------
 
 use Std.Test (assertEq)
@@ -103,3 +155,10 @@ valuesAreReadOrDefaulted () =
     (V.toList (ints (field "a" json)), float (field "b" json), textOr "x" "c" json, intOr 7 "z" json, boolOr False "d" json)
     (#[1, 2], 2.5, "hi", 7, True)
     "present fields are read and absent ones defaulted"
+
+@test
+floatsAreWrittenAsMeadowWroteThem : () -> () ! {Test, Abort}
+floatsAreWrittenAsMeadowWroteThem () =
+  let v = parse "{\"a\": -0.25, \"b\": [4.0, 0.1875, -2.5, 7], \"c\": {}, \"d\": \"x\\ny\", \"e\": [], \"f\": null, \"g\": true}" in
+  let u = assertEq (render v) "{\"a\":-0.25,\"b\":[4.0,0.1875,-2.5,7],\"c\":{},\"d\":\"x\\ny\",\"e\":[],\"f\":null,\"g\":true}" "compact" in
+  assertEq (renderIndented (parse "{\"a\": [1, -0.5], \"b\": {\"c\": 2}}")) "{\n  \"a\": [\n    1,\n    -0.5\n  ],\n  \"b\": {\n    \"c\": 2\n  }\n}" "indented"

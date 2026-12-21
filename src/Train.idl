@@ -204,7 +204,7 @@ sampleGrid flow model labels columns seed path =
 
 log : String -> List (String, Json) -> () ! {Console, Fs, Abort}
 log dir fields =
-  let line = Json.render (Json.jObject (V.fromList fields)) in
+  let line = J.render (Json.jObject (V.fromList fields)) in
   let u = putStrLn line in
   St.ok (appendString (dir ++ "/metrics.jsonl") (line ++ "\n"))
 
@@ -360,7 +360,7 @@ train configPath =
   let settings = settingsOf (J.field "train" config) in
   let flow = flowOf config in
   let u = St.ok (createDirAll (dir ++ "/samples")) in
-  let v = St.ok (writeString (dir ++ "/config.json") (Json.renderIndented config)) in
+  let v = St.ok (writeString (dir ++ "/config.json") (J.renderIndented config)) in
   T.run (\(w : ()) -> T.scope (\(x : ()) -> trainIn config name dir settings flow))
 
 -- The index of the class named `n` (by name or caption).

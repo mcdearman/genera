@@ -17,6 +17,7 @@
 -- in docs/idyll-port.md.
 
 use Std.Json as Json
+use Fields as J
 use Std.String as S
 use Std.Ffi as Ffi
 use Std.Ffi (Ptr)
@@ -114,7 +115,7 @@ write path metadata entries =
   if False then write path metadata entries else
   let sizes = L.map (\(e : Entry) -> elementSize e.dtype * L.foldl (\(n : Int) (d : Int) -> n * d) 1 e.shape) entries in
   let fields = L.zipWith (\(e : Entry) (es : (Int, Int)) -> describe e (fst es) (snd es)) entries (L.zip (ends sizes) sizes) in
-  let text = Json.render (Json.jObject (V.fromList (("__metadata__", metadataJson metadata) :: fields))) in
+  let text = J.render (Json.jObject (V.fromList (("__metadata__", metadataJson metadata) :: fields))) in
   let head = "${path}.head" in
   let u = ok (Sys.writeBytes head (headerBytes text)) in
   let parts = S.join " " (L.map (\(e : Entry) -> quote e.part) entries) in
@@ -188,7 +189,7 @@ withMetadata source metadata path =
         Nil -> fields
         _ -> ("__metadata__", metadataJson metadata) :: fields
   in
-  let text = Json.render (Json.jObject (V.fromList kept)) in
+  let text = J.render (Json.jObject (V.fromList kept)) in
   -- The tensors' offsets count from where they start, so they stand.
   let head = "${path}.head" in
   let partial = "${path}.partial" in

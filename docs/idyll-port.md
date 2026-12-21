@@ -156,10 +156,11 @@ elsewhere.
 
 ## Known differences, until upstream fixes land
 
-- Idyll's `Std.Json` writes a float with six decimals (`4.000000`, and
-  `0.224999` for 0.225) where Meadow's writes the shortest form (`4.0`). In
-  `serve`'s JSON this is `progress` and `cfg`, which parse to the same
-  numbers, to within 1e-6. Reported upstream.
+- Idyll's `Std.Json` writes a float with six decimals (`4.000000`) and
+  writes negative ones wrong (-0.25 as `-1.750000`), where Meadow's writes
+  the shortest form (`4.0`, `-0.25`). Genera writes JSON with its own
+  `Fields.render` and `Fields.renderIndented`, Meadow's format, until the fix
+  lands (reported upstream), so its files are as Meadow wrote them.
 - `serve` answers one request per connection (`Connection: close`) where
   Meadow's kept connections alive. Clients reconnect, as the app does.
 
@@ -179,15 +180,17 @@ elsewhere.
     only in ImageMagick's timestamps);
   - `edit-tasks data/trial <out> 40 5`: the same tasks (Idyll's `Std.Random`
     draws what Meadow's did), byte-identical tensors, and the same pixels
-    in the contact sheet.
+    in the contact sheet;
+  - `rl` for 3 rounds from the smoke-cpu run: the same `rl.jsonl` (but the
+    timings), the same `config.json`, and byte-identical checkpoint tensors.
 
 ## Status
 
 | Done in Idyll | Tests |
 | --- | --- |
-| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server, Nn, Images, Hub, Data, Dit, Flow, Train, Rewards, EditTasks | every Meadow test of these modules, and a few more |
-| Commands: `collect`, `serve`, `tokens`, `train`, `sample`, `classes`, `edit-tasks` | |
+| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server, Nn, Images, Hub, Data, Dit, Flow, Train, Rewards, EditTasks, Grpo | every Meadow test of these modules, and a few more |
+| Commands: `collect`, `serve`, `tokens`, `train`, `sample`, `classes`, `edit-tasks`, `rl` | |
 
-Still in Meadow: Grpo (`rl`); Resample and
+Still in Meadow: Resample and
 the Qwen modules (`generate`, `edit`); Captions, TextEncoder, Latents,
 LatentDit, LatentFlow, TrainT2I (the text-to-image commands).

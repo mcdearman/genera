@@ -43,6 +43,7 @@ use Std.Num.Float as F
 use Std.Num.Nat as N
 use Std.Random (withSeed, between, nextFloat)
 use Std.Json as Js
+use Fields as J
 use Std.Json (Json)
 use Std.Collections.List as L
 use Std.Collections.Vector as V
@@ -405,7 +406,7 @@ write dir out count seed =
         ("dataset", Js.jString dir) :: ("seed", Js.jInt seed) :: ("count", Js.jInt count) :: ("image_size", Js.jInt (Info.imageSize info))
           :: ("kinds", Js.jArray (V.fromList (L.map Js.jString kinds))) :: ("tasks", Js.jArray (V.fromList (tasksJson 0 tasks))) :: Nil))
   in
-  let w = St.ok (writeString (out ++ "/tasks.json") (Js.renderIndented json)) in
+  let w = St.ok (writeString (out ++ "/tasks.json") (J.renderIndented json)) in
   let x = contactSheet (out ++ "/contact.png") made count in
   let shown = if count < sheetTasks then count else sheetTasks in
   let lines = contactLines 0 (L.take (N.fromInt shown) tasks) in
