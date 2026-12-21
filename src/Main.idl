@@ -1,8 +1,6 @@
 -- Genera: generating images, and later 3D models and scenes, in Idyll.
 --
--- The port from Meadow goes on module by module (docs/idyll-port.md). The
--- commands here are the ones ported so far; the others still run through
--- Meadow, `meadow run . -- <command> ...`, until IdyllTorch is out.
+-- Every command is ported from Meadow (docs/idyll-port.md).
 --
 --   idyll run . -- collect configs/collect-openimages.json   build the photo dataset
 --   idyll run . -- train configs/dit-s-64.json               train, or resume
@@ -22,6 +20,10 @@
 --                                                             its captions' token ids
 --   idyll run . -- latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n]
 --                                                             its images' VAE latents
+--   idyll run . -- train-t2i configs/t2i-250m-256.json       train the text-to-image model, or resume
+--   idyll run . -- t2i <run dir> <out.png> <prompt> [steps=30] [cfg=4.0] [seed=0] [count=4] [shift=1.0]
+--                                                             images from a text-to-image run
+--   idyll run . -- t2i-params <config.json> [text_dim=1536]   its model's parameters
 --   idyll run . -- text-model <dir> [vocab=151936] [dim=64] [layers=2] [heads=4] [kv=2] [hidden=128]
 --                                                             a tiny random Qwen2, for CPU runs
 --   idyll run . -- text-check <model dir> [prompt]            the text encoder's likeliest next tokens
@@ -46,15 +48,10 @@ use QwenEdit as QwenEdit
 use Captions as Captions
 use TextEncoder as TextEncoder
 use Latents as Latents
+use TrainT2I as TrainT2I
 
 usage : String
-usage = "usage: idyll run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | edit-tasks <dataset dir> <out dir> <count> [seed] | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text> | generate <weights dir> <out.png> <prompt> [key=value...] | edit <weights dir> <source.png> <out.png> <instruction> [key=value...] | captions <config.json> | tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n] | latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n] | text-model <dir> [key=value...] | text-check <model dir> [prompt]"
-
--- The commands that still run through Meadow.
-onMeadow : List String
-onMeadow = #[
-  "train-t2i", "t2i", "t2i-params"
-]
+usage = "usage: idyll run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | edit-tasks <dataset dir> <out dir> <count> [seed] | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text> | generate <weights dir> <out.png> <prompt> [key=value...] | edit <weights dir> <source.png> <out.png> <instruction> [key=value...] | captions <config.json> | tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n] | latents <dataset dir> <vae dir> [batch=32] [flips=1] [part=k/n] | train-t2i <config.json> | t2i <run dir> <out.png> <prompt> [key=value...] | t2i-params <config.json> [text_dim=1536] | text-model <dir> [key=value...] | text-check <model dir> [prompt]"
 
 showIds : Vector Int -> String
 showIds ids = "[${S.join ", " (V.toList (V.map S.fromInt ids))}]"
@@ -89,10 +86,11 @@ command args =
   else if name == "captions" then Captions.collect (V.getOr "" args 1)
   else if name == "tokenize" then Captions.tokenize (V.toList (V.drop args 1))
   else if name == "latents" then Latents.command (V.toList (V.drop args 1))
+  else if name == "train-t2i" then TrainT2I.train (V.getOr "" args 1)
+  else if name == "t2i" then TrainT2I.command (V.toList (V.drop args 1))
+  else if name == "t2i-params" then TrainT2I.paramsCommand (V.toList (V.drop args 1))
   else if name == "text-model" then TextEncoder.randomCommand (V.toList (V.drop args 1))
   else if name == "text-check" then TextEncoder.checkCommand (V.toList (V.drop args 1))
-  else if L.any (\(c : String) -> c == name) onMeadow then
-    abort "`${name}` is not ported to Idyll yet: run it with `meadow run . -- ${name} ...` (docs/idyll-port.md)"
   else putStrLn usage
 
 main : () -> () ! Eff
