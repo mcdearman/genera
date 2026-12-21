@@ -105,6 +105,7 @@ boolOr fallback name json = case Json.get name json of
 use Std.Num.Float as F
 use Std.Collections.List as L
 
+@pub
 floatText : Float -> String
 floatText x = if F.isFinite x then "${x}" else "null"
 
