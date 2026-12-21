@@ -79,6 +79,7 @@ record Settings = {
   labels : String
 }
 
+@pub
 labelsUrl : String -> String ! Abort
 labelsUrl "train" = "${metadataUrl}/oidv7-train-annotations-human-imagelabels.csv"
 labelsUrl "validation" = "${metadataUrl}/oidv7-val-annotations-human-imagelabels.csv"

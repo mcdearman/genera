@@ -17,6 +17,9 @@
 --                                                             text-to-image with Qwen-Image's weights
 --   idyll run . -- edit <weights dir> <source.png> <out.png> <instruction> [key=value...]
 --                                                             instruction editing with Qwen-Image-Edit's weights
+--   idyll run . -- captions configs/collect-captions-256.json  build the captioned dataset
+--   idyll run . -- tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n]
+--                                                             its captions' token ids
 
 use Std.Collections.Vector as V
 use Std.Collections.Vector (Vector)
@@ -35,15 +38,15 @@ use Std.Exn (Exn, toResult)
 use Sys as Sys
 use QwenImage as QwenImage
 use QwenEdit as QwenEdit
+use Captions as Captions
 
 usage : String
-usage = "usage: idyll run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | edit-tasks <dataset dir> <out dir> <count> [seed] | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text> | generate <weights dir> <out.png> <prompt> [key=value...] | edit <weights dir> <source.png> <out.png> <instruction> [key=value...]"
+usage = "usage: idyll run . -- collect <config.json> | train <config.json> | rl <config.json> | sample <run dir> <count> [class...] | classes <dataset dir> | edit-tasks <dataset dir> <out dir> <count> [seed] | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text> | generate <weights dir> <out.png> <prompt> [key=value...] | edit <weights dir> <source.png> <out.png> <instruction> [key=value...] | captions <config.json> | tokenize <dataset dir> <tokenizer dir> [max_tokens=128] [part=k/n]"
 
 -- The commands that still run through Meadow.
 onMeadow : List String
 onMeadow = #[
-  "captions",
-  "tokenize", "latents", "train-t2i", "t2i", "t2i-params", "text-model", "text-check"
+  "latents", "train-t2i", "t2i", "t2i-params", "text-model", "text-check"
 ]
 
 showIds : Vector Int -> String
@@ -76,6 +79,8 @@ command args =
   else if name == "tokens" then tokens args
   else if name == "generate" then QwenImage.command (V.toList (V.drop args 1))
   else if name == "edit" then QwenEdit.command (V.toList (V.drop args 1))
+  else if name == "captions" then Captions.collect (V.getOr "" args 1)
+  else if name == "tokenize" then Captions.tokenize (V.toList (V.drop args 1))
   else if L.any (\(c : String) -> c == name) onMeadow then
     abort "`${name}` is not ported to Idyll yet: run it with `meadow run . -- ${name} ...` (docs/idyll-port.md)"
   else putStrLn usage

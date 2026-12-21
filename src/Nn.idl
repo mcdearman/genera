@@ -6,6 +6,8 @@
 
 use Std.Collections.List as L
 use Std.Num.Float as F
+use Std.St as St
+use Std.Num.Bits (shr)
 use Std.Exn (throw)
 use Torch as T
 use Torch (Tensor, Device, Dtype)
@@ -62,6 +64,28 @@ shrink from to x =
   if from == to then x
   else if from < to or from % 2 != 0 then throw "cannot shrink ${S.fromInt from}px images to ${S.fromInt to}px"
   else shrink (from / 2) to (downsample2 x)
+
+-- --- integers --------------------------------------------------------------
+
+-- An `Int64` tensor of `shape` holding `xs`, row-major: through their bytes,
+-- in time linear in their number. (`T.fromInts` copies its list through
+-- `arrayFromList`, which in idyll 0.1.0-alpha takes time quadratic in its
+-- length: minutes over a shard's token ids.)
+@pub
+int64s : List Int -> List Int -> Tensor ! T.Torch
+int64s shape xs = T.fromBytes shape T.Int64 (int64Bytes xs)
+
+int64Bytes : List Int -> Array UInt8
+int64Bytes xs = St.freeze (fillInt64 (St.newArray (8 * L.length xs) (toUInt8 0)) 0 xs)
+
+fillInt64 : St.StArray UInt8 -> Int -> List Int -> St.StArray UInt8
+fillInt64 m at Nil = m
+fillInt64 m at (x :: rest) = fillInt64 (littleEndian m at 8 x) (at + 8) rest
+
+-- The low `n` bytes of `v`, least significant first, at `at`.
+@terminating
+littleEndian : St.StArray UInt8 -> Int -> Int -> Int -> St.StArray UInt8
+littleEndian m at n v = if n <= 0 then m else littleEndian (St.set m at (toUInt8 v)) (at + 1) (n - 1) (shr v 8)
 
 -- --- activations and norms ---------------------------------------------------
 
@@ -202,3 +226,12 @@ normsClampsAndShrinks () =
         let shrunk = T.toFloats (shrink 4 1 (T.reshape (li #[1, 1, 4, 4]) (T.cast T.Float32 (T.arange 0 16)))) in
         (normed, clamped, shrunk))
   in assertEq got (Ok (True, lf #[0.0, 0.5, 1.0], lf #[7.5])) "rms of (3, 4), clamped values, a 4x4 mean"
+
+@test
+intsGoInThroughTheirBytes : () -> () ! {Test, Process}
+intsGoInThroughTheirBytes () =
+  let xs = li #[0, 1, 0 - 1, 255, 256, 151643, 0 - 300, 4294967296] in
+  let got = torch (\(u : ()) ->
+        let t = int64s (li #[2, 4]) xs in
+        (T.shape t, T.dtype t == T.Int64, T.toInts t))
+  in assertEq got (Ok (li #[2, 4], True, xs)) "the same integers, negative ones too"
