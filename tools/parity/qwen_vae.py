@@ -1,4 +1,4 @@
-"""Reference outputs for src/QwenVae.mw, from diffusers' AutoencoderKLQwenImage.
+"""Reference outputs for src/QwenVae.idl, from diffusers' AutoencoderKLQwenImage.
 
 Builds a tiny Qwen-Image VAE with random weights (fixed seed, the real
 config's temporal flags, norm gammas moved away from 1 so they are exercised),

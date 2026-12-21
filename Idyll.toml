@@ -2,9 +2,7 @@
 name = "Genera"
 version = "0.1.0"
 
-# Genera in Idyll, beside the Meadow package (Meadow.toml) while the port goes
-# on: `idyll` builds the `.idl` modules in src/, `meadow` the `.mw` ones.
-# docs/idyll-port.md has the plan.
+# Genera was written in Meadow first; docs/idyll-port.md records the port.
 
 [dependencies]
 # A checkout of https://github.com/mcdearman/IdyllTorch beside this one: its

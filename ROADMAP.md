@@ -21,14 +21,14 @@ A pixel-space diffusion transformer, class-conditional, trained on up to about
 ## Open weights (alongside the stages)
 
 Frontier quality needs far more compute and data than a single-GPU budget
-buys, so Genera also builds on open-weights models, ported to Meadow and
+buys, so Genera also builds on open-weights models, ported to Idyll and
 checked against their reference implementations:
 
 - [x] Qwen-Image (20B, Apache 2.0) text-to-image: `generate`
 - [x] Qwen-Image-Edit (Apache 2.0): instruction editing, the source image's
       latents as extra tokens (stage 4 below, without training from scratch):
       `edit`, matching diffusers on tiny models; not yet run on real weights
-- [ ] LoRA fine-tuning of Qwen-Image in Meadow, within the GPU budget
+- [ ] LoRA fine-tuning of Qwen-Image in Idyll, within the GPU budget
 - [ ] 3D from open weights: TRELLIS (MIT) image-to-3D
 
 ## 2. Images from text
@@ -44,7 +44,8 @@ Replace the class table with a text encoder, using the same conditioning path.
   500k of its training photos in full sentences. Shorter captions can come from
   the labels already in each shard (`all_labels`).
 - Encoder: a pretrained one loaded from safetensors, the way Cogito runs
-  Pythia from Meadow (a tokenizer and forward pass written in Meadow). Its
+  Pythia from Meadow (a tokenizer and forward pass written in Meadow; Genera's
+  own is now `TextEncoder`, Qwen2.5 in Idyll). Its
   pooled embedding goes into adaLN, and its tokens join the image tokens in
   joint attention (MMDiT, as in SD3 and FLUX).
 - Data: grow past 148k photos. The collector's `per_class` and category list
@@ -60,7 +61,7 @@ space is far cheaper.
 
 - An autoencoder with a 16-channel latent at 8x downsampling (FLUX, SD3),
   trained with reconstruction, perceptual and adversarial losses. This needs
-  `conv2d`, `groupNorm` and `interpolate` from MeadowTorch (requested).
+  `conv2d`, `groupNorm` and `interpolate`, which IdyllTorch has.
 - Train the transformer on latents at 256, then 512 px, with
   resolution-dependent time shift.
 
@@ -85,7 +86,7 @@ Two routes, in this order:
   reconstruct 3D Gaussians or a mesh from the views with a feed-forward
   reconstruction model (LRM, as in Instant3D and Hunyuan3D). Training data is
   renders of CC-licensed 3D assets (Objaverse), made with a renderer driven from
-  Meadow.
+  Idyll.
 - **Native 3D latents**: a 3D autoencoder over sparse voxel or point latents
   (TRELLIS, Hunyuan3D-2) with the same flow transformer generating in that
   space, decoded to meshes or Gaussians for rendering.

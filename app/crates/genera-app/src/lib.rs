@@ -148,7 +148,7 @@ pub fn decode_png(bytes: &[u8]) -> Option<Image> {
 
 fn random_seed() -> u64 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    // Meadow's integers are signed 64-bit: keep seeds well inside them.
+    // Idyll's integers are signed 64-bit: keep seeds well inside them.
     ((t ^ (t >> 29)).wrapping_mul(0x9E3779B97F4A7C15) % 2_147_483_647) as u64
 }
 

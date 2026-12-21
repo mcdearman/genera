@@ -1,4 +1,4 @@
-"""Pillow's resizes, for Genera's src/Resample.mw.
+"""Pillow's resizes, for Genera's src/Resample.idl.
 
     /home/user/torchvenv/bin/python tools/parity/resample.py
 

@@ -3,7 +3,7 @@
 #
 #   tools/jarvis.sh up [GPU] [STORAGE_GB]   create the instance (default RTX-PRO6000, 300 GB)
 #   tools/jarvis.sh status                  the instance's status.json: running job, finished ones, GPU
-#   tools/jarvis.sh logs <job> [lines]      the end of a job's log (or `agent`, `setup-meadow`, ...)
+#   tools/jarvis.sh logs <job> [lines]      the end of a job's log (or `agent`, `setup-idyll`, ...)
 #   tools/jarvis.sh get <path> [out]        fetch a file the instance serves (e.g. runs/x/metrics.jsonl)
 #   tools/jarvis.sh pull <run name>         copy runs/<run>/ back: metrics, config, samples (not checkpoints)
 #   tools/jarvis.sh url                     the instance's file server
@@ -12,8 +12,8 @@
 #
 # How it works: `up` uploads a startup script to Jarvis Labs that clones this
 # repository from GitHub at the current branch and starts
-# tools/jarvis-agent.sh. The agent installs Meadow and MeadowTorch, and Idyll
-# and IdyllTorch, pulls the branch every minute, and runs the jobs listed in
+# tools/jarvis-agent.sh. The agent installs Idyll (and the Meadow runtime it
+# runs on) and IdyllTorch, pulls the branch every minute, and runs the jobs listed in
 # jarvis/jobs.txt that have not run yet. So to run something, add a line to
 # jarvis/jobs.txt, commit and push the branch:
 #

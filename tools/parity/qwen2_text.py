@@ -1,4 +1,4 @@
-"""Qwen2.5-1.5B through transformers, to compare with `meadow run . -- text-check`.
+"""Qwen2.5-1.5B through transformers, to compare with `idyll run . -- text-check`.
 
     python tools/parity/qwen2_text.py /home/hf/Qwen2.5-1.5B "The capital of France is"
 

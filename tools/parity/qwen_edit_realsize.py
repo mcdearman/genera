@@ -10,7 +10,7 @@ sections (16, 24, 24) and vocabulary, but is 3 layers of width 512; the
 transformer and VAE are tiny. Weights are random but scaled so activations
 are not degenerate. Then, e.g.:
 
-  meadow run . -- edit <dir> runs/qwen/fox.png <dir>/genera.png "Put a red knitted winter hat on the fox" steps=1 width=64 height=64 dump=<dir>/parts.safetensors dtype=bfloat16
+  idyll run . -- edit <dir> runs/qwen/fox.png <dir>/genera.png "Put a red knitted winter hat on the fox" steps=1 width=64 height=64 dump=<dir>/parts.safetensors dtype=bfloat16
   python tools/parity/qwen_edit_gpu_compare.py <dir> runs/qwen/fox.png "Put a red knitted winter hat on the fox" <dir>/parts.safetensors <dir> --device cpu --dtype bfloat16 --no-image --pil-processor
 """
 import json

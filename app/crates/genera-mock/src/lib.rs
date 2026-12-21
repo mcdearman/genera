@@ -1,6 +1,6 @@
 //! A stand-in for Genera's server: the same API (docs/app.md), answered with
 //! placeholder pictures, so that the app can be tried and tested on a machine
-//! with no GPU and no Meadow.
+//! with no GPU and no Idyll.
 //!
 //! Jobs run one at a time, each taking `seconds` (3 to begin with) and moving
 //! through the stages the real server reports. A generated picture is a

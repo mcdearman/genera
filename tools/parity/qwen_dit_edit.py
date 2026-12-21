@@ -1,4 +1,4 @@
-"""Reference outputs for `src/QwenDit.mw` in Qwen-Image-Edit's mode: the
+"""Reference outputs for `src/QwenDit.idl` in Qwen-Image-Edit's mode: the
 image tokens are the noisy latents of the output, 4 x 6 patches, followed by
 the source image's latents, 6 x 8 patches, and `img_shapes` lists both.
 diffusers gives the second image rope frame index 1 (the first has 0), and

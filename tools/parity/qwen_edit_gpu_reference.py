@@ -1,4 +1,4 @@
-"""Run diffusers' QwenImageEditPipeline on the GPU, for comparing with `meadow run . -- edit`.
+"""Run diffusers' QwenImageEditPipeline on the GPU, for comparing with `idyll run . -- edit`.
 
   python tools/parity/qwen_edit_gpu_reference.py <Qwen-Image-Edit dir> <source.png> <out.png> "<instruction>" [seed]
 

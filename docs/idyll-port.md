@@ -21,19 +21,17 @@ written in Meadow (front/), which never finishes compiling IdyllTorch.
 
 ## How the port is laid out
 
-- **One package, two manifests, during the move.** `Idyll.toml` sits beside
-  `Meadow.toml`, and each module's `.idl` sits beside its `.mw` in `src/`.
-  `idyll` reads only `.idl` files and `meadow` only `.mw` files, so both build
-  from one checkout. Every command keeps working, through Meadow, until its
-  Idyll version exists.
-- **A module moves whole, with its tests.** When `src/X.idl` lands with every
-  `@test` that `src/X.mw` had (same names, same cases, same fixtures), and
-  `idyll test` passes, `X.mw` stays only as long as other Meadow modules
-  import it.
-- **The end state.** Every module is in Idyll and `Main.idl` has every
-  command. Then `Meadow.toml` and the `.mw` files go, the tools
-  (`tools/jarvis*.sh`, `tools/collect.sh`) build Idyll and IdyllTorch, and the
-  README and roadmap say Idyll.
+- **One package, two manifests, during the move.** `Idyll.toml` sat beside
+  `Meadow.toml`, and each module's `.idl` beside its `.mw` in `src/`.
+  `idyll` reads only `.idl` files and `meadow` only `.mw` files, so both built
+  from one checkout, and every command kept working, through Meadow, until
+  its Idyll version existed.
+- **A module moved whole, with its tests**: every `@test` that `src/X.mw` had
+  (same names, same cases, same fixtures).
+- **The end state, now reached.** Every module is in Idyll and `Main.idl` has
+  every command. `Meadow.toml` and the `.mw` files are gone (git history keeps
+  them), the Jarvis tools build Idyll and IdyllTorch and run jobs with
+  `idyll run . --`, and the README and roadmap say Idyll.
 
 ## Translating Meadow to Idyll
 
@@ -136,14 +134,15 @@ IdyllTorch will be at `mcdearman/IdyllTorch`. Once it is there, the
 dependency becomes `Torch = { path = "../IdyllTorch" }` (or its git URL), as
 MeadowTorch's is now.
 
-### Last
+### Last (done)
 
-- `tools/jarvis.sh`, `tools/jarvis-bootstrap.sh`, `tools/jarvis-agent.sh`
-  and `tools/collect.sh` install `idyll` (via meadowup) and IdyllTorch's
-  shim, and run `idyll run . --`.
-- `serve`'s default `runner` becomes `idyll run --release . --`.
+- `tools/jarvis.sh`, `tools/jarvis-agent.sh` and `tools/collect.sh` install
+  Idyll (built from source), the Meadow runtime it runs on, and IdyllTorch's
+  shim, and run jobs with `idyll run . --`. MeadowTorch is no longer
+  installed.
+- `serve`'s default `runner` is `idyll run . --`.
 - README, ROADMAP and `docs/app.md`: Idyll in place of Meadow.
-- Remove `Meadow.toml` and every `.mw`.
+- `Meadow.toml` and every `.mw` are removed.
 
 Both builds share one limitation: `edit` with a non-square output fails at
 the final PNG, as `Images.savePng` takes square images.
@@ -164,6 +163,18 @@ elsewhere.
   the shortest form (`4.0`, `-0.25`). Genera writes JSON with its own
   `Fields.render` and `Fields.renderIndented`, Meadow's format, until the fix
   lands (reported upstream), so its files are as Meadow wrote them.
+- **Start-up and speed.** `idyll run . --` (the debug build, run as bytecode
+  by Glade) takes about 80 s before the program starts, even with nothing to
+  rebuild: about half in the driver, which lowers the package to Cut again
+  on every run, and half in `meadow` loading that Cut (3.5 GB). Meadow's
+  `meadow run` started in about 3 s. The release build, `idyll run --release
+  . --`, compiles a native executable through Silo (about 10 minutes the
+  first time on 4 cores), then takes about 35 s to start (the driver's
+  lowering again) and runs at native speed: `train configs/smoke-cpu.json`
+  in 2.3 s, to the same checkpoint bytes and pixels as the debug build and
+  Meadow. `target/release/native/Genera` runs it with no start-up at all.
+  So `serve`'s runner and the Jarvis jobs use `idyll run --release . --`. On
+  tiny models the debug build ran 2-3x slower than Meadow's JIT.
 - `serve` answers one request per connection (`Connection: close`) where
   Meadow's kept connections alive. Clients reconnect, as the app does.
 
@@ -190,13 +201,28 @@ elsewhere.
     that need the real Qwen-Image weights skip without them, in both builds;
   - `rl` for 3 rounds from the smoke-cpu run: the same `rl.jsonl` (but the
     timings), the same `config.json`, and byte-identical checkpoint tensors.
+  - `captions configs/captions-trial.json` (the real network): every meta
+    file, shard, caption file and `dataset.json` byte-identical; `tokenize`
+    on it with the real Qwen tokenizer: the same token files; `latents` with
+    the fixture VAE: byte-identical latent files;
+  - `text-model`: the same `config.json` (its weights are drawn unseeded, in
+    both builds, so two runs of either differ); `text-check` on one tiny
+    Qwen2: the same hidden values and top tokens;
+  - `train-t2i` on a tiny config (fixture VAE, tiny Qwen2, micro-batches, 6
+    steps): the same `metrics.jsonl` (but `images_per_sec`), `config.json`
+    and `prompts.txt`, a byte-identical checkpoint (411 tensors, with EMA and
+    AdamW's state) and the same sample pixels; resumed to step 8, the same
+    again; `t2i` from it: the same pixels; `t2i-params`: the same lines.
 
 ## Status
 
-| Done in Idyll | Tests |
-| --- | --- |
-| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server, Nn, Images, Hub, Data, Dit, Flow, Train, Rewards, EditTasks, Grpo, Resample, QwenSchedule, QwenVae, QwenDit, QwenText, QwenVision, QwenImage, QwenEdit | every Meadow test of these modules, and a few more |
-| Commands: `collect`, `serve`, `tokens`, `train`, `sample`, `classes`, `edit-tasks`, `rl`, `generate`, `edit` | |
+The port is done. Every module and command is in Idyll, with every Meadow
+`@test` under its Meadow name and with the same cases.
 
-Still in Meadow: Captions, TextEncoder, Latents, LatentDit, LatentFlow,
-TrainT2I (the text-to-image commands).
+| Modules | Commands |
+| --- | --- |
+| Fields, Categories, Unicode, Bpe, Sys, Safetensors, Dataset, Collect, Http, Server | `collect`, `serve`, `tokens` |
+| Nn, Images, Hub, Data, Dit, Flow, Train | `train`, `sample`, `classes` |
+| Rewards, EditTasks, Grpo | `rl`, `edit-tasks` |
+| Resample, QwenSchedule, QwenVae, QwenDit, QwenText, QwenVision, QwenImage, QwenEdit | `generate`, `edit` |
+| Captions, TextEncoder, Latents, LatentDit, LatentFlow, TrainT2I | `captions`, `tokenize`, `latents`, `text-model`, `text-check`, `train-t2i`, `t2i`, `t2i-params` |

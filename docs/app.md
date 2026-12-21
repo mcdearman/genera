@@ -32,7 +32,7 @@ desktop one is the real window (under Xvfb, drawn by lavapipe, driven with
 xdotool); the others come from `examples/screenshot.rs`.
 
 The app is a client. Generation runs where a GPU is, in **Genera's server**
-(`meadow run . -- serve`), which this document describes below.
+(`idyll run . -- serve`), which this document describes below.
 
 ## Layout of the code
 
@@ -44,7 +44,7 @@ The app is a client. Generation runs where a GPU is, in **Genera's server**
 | `app/crates/genera-viewer` | the viewer: a Mira app hosted on the window's graphics device |
 | `app/crates/genera-app` | the Neo app (`genera` binary), and `examples/screenshot.rs`, which drives it with no window |
 | `app/android` | the Android library and its `cargo apk` manifest |
-| `src/Server.mw` | the server: the `serve` command |
+| `src/Server.idl` | the server: the `serve` command |
 | `tools/genera_fake_job.py` | a stand-in for `generate`/`edit` that makes placeholders without a GPU |
 | `tools/jarvis_serve.py` | the Jarvis instance's file server, which also passes `/api/` on to the server |
 
@@ -73,14 +73,14 @@ as `sessions/<id>/turn-<n>.png`.
 The real server, on a machine with a GPU and Qwen-Image's weights:
 
 ```sh
-meadow run . -- serve /path/to/Qwen-Image 8770 edit=/path/to/Qwen-Image-Edit
+idyll run . -- serve /path/to/Qwen-Image 8770 edit=/path/to/Qwen-Image-Edit
 ```
 
 The same server with no GPU, running the stand-in instead of the model (to
 try the server itself):
 
 ```sh
-meadow run . -- serve none 8770 edit=none runner="python3 tools/genera_fake_job.py"
+idyll run . -- serve none 8770 edit=none runner="python3 tools/genera_fake_job.py"
 ```
 
 Tests and the screenshots:
@@ -91,7 +91,7 @@ cargo test -p genera-client -p genera-mock -p genera-viewer -p genera-app
 cargo run -p genera-app --example screenshot -- /tmp/shots          # against the mock
 GENERA_SERVER=http://127.0.0.1:8770 cargo run -p genera-app --example screenshot -- /tmp/shots
 cargo run -p genera-viewer --example view_png -- picture.png out.png 0.5 0.2   # the viewer alone
-meadow test . Server                                                # the server's own tests (from the root)
+idyll test Server                                                      # the server's own tests (from the root)
 ```
 
 The screenshot example renders on any graphics adapter, including lavapipe
@@ -99,7 +99,7 @@ The screenshot example renders on any graphics adapter, including lavapipe
 
 ## The server
 
-`meadow run . -- serve <weights dir> [port] [key=value...]`
+`idyll run . -- serve <weights dir> [port] [key=value...]`
 
 | key | default | |
 | --- | ------- | - |
@@ -107,7 +107,7 @@ The screenshot example renders on any graphics adapter, including lavapipe
 | `host` | 127.0.0.1 | `0.0.0.0` to take connections from other machines (there is no authentication: see Jarvis below) |
 | `edit` | none | Qwen-Image-Edit's weights; without it, edit jobs are refused |
 | `state` | `runs/server` | where the jobs are kept |
-| `runner` | `meadow run . --` | the command that runs `generate` and `edit` |
+| `runner` | `idyll run --release . --` | the command that runs `generate` and `edit` (the native build: about 35 s to start once built, where the bytecode build's `idyll run . --` takes about 80 s and runs slower; after `idyll build --release`, `target/release/native/Genera` starts at once) |
 
 The server never touches the GPU itself. Each job runs as a command of its
 own, one at a time: `<runner> generate <weights> <out.png> <prompt> size=…
@@ -137,7 +137,7 @@ endpoint and behind the same token:
    beside the others), commit and push:
 
    ```
-   serve-1 now meadow run . -- serve /home/hf/Qwen-Image 8770
+   serve-1 now idyll run . -- serve /home/hf/Qwen-Image 8770
    ```
 
    with `edit=/home/hf/Qwen-Image-Edit` once those weights are fetched. If the

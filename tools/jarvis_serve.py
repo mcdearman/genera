@@ -7,7 +7,7 @@ samples and checkpoints of a run can be fetched over the instance's HTTPS
 endpoint by a machine that cannot SSH in. Directories are listed; nothing can
 be written.
 
-/<token>/api/... is passed on to Genera's server (`meadow run . -- serve`,
+/<token>/api/... is passed on to Genera's server (`idyll run . -- serve`,
 docs/app.md) on 127.0.0.1:<api port> (8770 unless given), so that the app
 reaches it through the one port Jarvis Labs gives the instance, behind the
 same token: the app's server address is then https://<endpoint>/<token>/api.

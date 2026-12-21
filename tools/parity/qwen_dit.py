@@ -1,4 +1,4 @@
-"""Reference outputs for `src/QwenDit.mw`: a tiny Qwen-Image transformer.
+"""Reference outputs for `src/QwenDit.idl`: a tiny Qwen-Image transformer.
 
 Builds a 2-block `diffusers.QwenImageTransformer2DModel` with random weights
 (fixed seed), saves it as a diffusers component directory, runs it on fixed

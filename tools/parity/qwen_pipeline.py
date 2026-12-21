@@ -1,4 +1,4 @@
-"""End-to-end check of `meadow run . -- generate` against diffusers' QwenImagePipeline.
+"""End-to-end check of `idyll run . -- generate` against diffusers' QwenImagePipeline.
 
 Builds a complete, tiny Qwen-Image with random weights: the real tokenizer and
 scheduler config, a 2-layer text encoder (with the real vocabulary, so real
@@ -9,7 +9,7 @@ and the raw values to <dir>/reference.npy. Then run Genera on the same
 directory and compare:
 
   /home/user/torchvenv/bin/python tools/parity/qwen_pipeline.py <dir>
-  meadow run . -- generate <dir> <dir>/genera.png "<prompt>" size=64 steps=4 seed=7
+  idyll run . -- generate <dir> <dir>/genera.png "<prompt>" size=64 steps=4 seed=7
   /home/user/torchvenv/bin/python tools/parity/qwen_pipeline.py <dir> --compare
 
 Both draw the starting noise from libtorch's CPU generator seeded the same
@@ -95,7 +95,7 @@ def build(out):
     np.save(f"{out}/reference.npy", image)
     Image.fromarray((image * 255).round().astype(np.uint8)).save(f"{out}/reference.png")
     print(f"reference written to {out}; now run:")
-    print(f'  meadow run . -- generate {out} {out}/genera.png "{PROMPT}" size={SIZE} steps={STEPS} seed={SEED} cfg={CFG}')
+    print(f'  idyll run . -- generate {out} {out}/genera.png "{PROMPT}" size={SIZE} steps={STEPS} seed={SEED} cfg={CFG}')
 
 
 def compare(out):

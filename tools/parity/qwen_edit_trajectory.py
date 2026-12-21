@@ -1,6 +1,6 @@
 """Compare a whole edit trajectory with diffusers', from Genera's own starting noise.
 
-  meadow run . -- edit <dir> <source.png> <out.png> "<instruction>" steps=N dump=<d>/parts.safetensors
+  idyll run . -- edit <dir> <source.png> <out.png> "<instruction>" steps=N dump=<d>/parts.safetensors
   python tools/parity/qwen_edit_trajectory.py <dir> <source.png> "<instruction>" <d>/parts N <out dir>
 
 Reads <d>/parts-step-0.safetensors (`start`, the packed starting noise) and each

@@ -7,18 +7,18 @@
 # The instance's startup script (tools/jarvis.sh `bootstrap`) clones this
 # repository from GitHub and starts this. It then:
 #
-# 1. installs Rust, Meadow, MeadowTorch and its shim, and Idyll and IdyllTorch
-#    and its shim, under /home (once; /home survives a pause),
+# 1. installs Rust, Meadow (the runtime Idyll's programs run on), Idyll, and
+#    IdyllTorch and its shim, under /home (once; /home survives a pause),
 # 2. serves /home/www read-only on `port`, under /<token>/: the logs, every
 #    run's metrics, samples and checkpoints, and status.json,
 # 3. every minute pulls `branch` and runs the jobs in jarvis/jobs.txt that have
 #    not run yet, one at a time, in file order.
 #
 # jobs.txt: one job per line, `<id> <command...>`, where the command is
-#   collect <config> | train <config> | sample <args...>   (meadow run . -- ...)
-#   idyll <command> <args...>                              (idyll run . -- ...: the
-#                                                           commands ported to Idyll,
-#                                                           docs/idyll-port.md)
+#   collect <config> | train <config> | sample <args...>   (idyll run --release . -- ...:
+#                                                           any of Genera's commands)
+#   idyll <command> <args...>                              (the same, kept for the
+#                                                           lines written that way)
 #   sh <shell command>                                     (in /home/genera)
 #   stop <id>                                              (kill a running job)
 #   now <shell command>     (runs at once, beside the running job: for looking
@@ -33,7 +33,9 @@ port=${3:-6006}
 
 export CARGO_HOME=/home/.cargo RUSTUP_HOME=/home/.rustup MEADOW_HOME=/home/.meadow IDYLL_HOME=/home/.idyll
 export PATH=/home/.cargo/bin:/home/.meadow/bin:/home/.idyll/bin:$PATH
-export MEADOW_THREADS=1 MEADOW_TORCH_LIB=/home/.local/lib/libmeadow_torch.so
+# libtorch keeps its grad mode per OS thread: one scheduler worker keeps every
+# green thread on one OS thread.
+export MEADOW_THREADS=1
 export IDYLL_TORCH_LIB=/home/.local/lib/libidyll_torch.so
 mkdir -p /home/logs /home/jobs /home/www
 note() { echo "$(date -u +%FT%TZ) $*"; }
@@ -43,8 +45,8 @@ setup() {
   command -v tmux >/dev/null && command -v convert >/dev/null ||
     (apt-get update -qq && apt-get install -y -qq tmux rsync imagemagick curl git >/dev/null)
   [ -x /home/.cargo/bin/cargo ] || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null
-  # Meadow follows its master branch too: MeadowTorch's main may need a newer
-  # Meadow than the one built here, so it is rebuilt when master has moved.
+  # Meadow, whose runtime Idyll's programs run on, follows its master branch:
+  # Idyll's master may need a newer one, so it is rebuilt when master has moved.
   [ -d /home/meadow ] || git clone -q https://github.com/meadow-lang/meadow /home/meadow
   (cd /home/meadow && git checkout -q -- . && git pull -q) || note "setup: meadow pull failed"
   mbuilt=$(cat /home/.meadow/meadow.rev 2>/dev/null)
@@ -54,22 +56,6 @@ setup() {
       { note "setup: meadow failed"; tail -20 /home/logs/setup-meadow.log; return 1; }
     mkdir -p /home/.meadow && echo "$mhead" > /home/.meadow/meadow.rev
     note "setup: Meadow built at $(git -C /home/meadow log --oneline -1)"
-  fi
-  # MeadowTorch follows its main branch: pulled at every start, and the shim
-  # rebuilt when the checkout moved (or was never built).
-  # (MeadowTorch is archived at mcdearman/MeadowTorch; meadow-lang/MeadowTorch
-  # is now another repository.)
-  [ -d /home/MeadowTorch ] || git clone -q https://github.com/mcdearman/MeadowTorch /home/MeadowTorch
-  (cd /home/MeadowTorch && git checkout -q -- . && git pull -q) || note "setup: MeadowTorch pull failed"
-  built=$(cat /home/.local/lib/meadow_torch.rev 2>/dev/null)
-  head=$(git -C /home/MeadowTorch rev-parse HEAD)
-  if [ ! -f /home/.local/lib/libmeadow_torch.so ] || [ "$built" != "$head" ]; then
-    LIBTORCH=$(python -c 'import os, torch; print(os.path.dirname(torch.__file__))')
-    export LIBTORCH
-    (cd /home/MeadowTorch && PREFIX=/home/.local shim/build.sh install) > /home/logs/setup-shim.log 2>&1 ||
-      { note "setup: shim failed"; tail -20 /home/logs/setup-shim.log; return 1; }
-    echo "$head" > /home/.local/lib/meadow_torch.rev
-    note "setup: MeadowTorch shim built at $(git -C /home/MeadowTorch log --oneline -1)"
   fi
   # Idyll follows its master branch, built from source as its install script
   # builds it (the Rust driver), and rebuilt when master has moved.
@@ -83,7 +69,8 @@ setup() {
     mkdir -p /home/.idyll && echo "$ihead" > /home/.idyll/idyll.rev
     note "setup: Idyll built at $(git -C /home/idyll log --oneline -1)"
   fi
-  # IdyllTorch follows its main branch, as MeadowTorch does.
+  # IdyllTorch follows its main branch: pulled at every start, and the shim
+  # rebuilt when main has moved.
   [ -d /home/IdyllTorch ] || git clone -q https://github.com/mcdearman/IdyllTorch /home/IdyllTorch
   (cd /home/IdyllTorch && git checkout -q -- . && git pull -q) || note "setup: IdyllTorch pull failed"
   tbuilt=$(cat /home/.local/lib/idyll_torch.rev 2>/dev/null)
@@ -96,9 +83,8 @@ setup() {
     echo "$thead" > /home/.local/lib/idyll_torch.rev
     note "setup: IdyllTorch shim built at $(git -C /home/IdyllTorch log --oneline -1)"
   fi
-  # Genera's Meadow.toml finds MeadowTorch beside it, and its Idyll.toml
-  # IdyllTorch.
-  [ -e /home/MeadowTorch ] && [ -e /home/IdyllTorch ] || return 1
+  # Genera's Idyll.toml finds IdyllTorch beside it.
+  [ -e /home/IdyllTorch ] || return 1
   note "setup: done ($(meadow --version 2>&1 | head -1); $(idyll --version 2>&1 | head -1))"
 }
 
@@ -179,8 +165,8 @@ tick() {
     local line
     case "$cmd" in
       sh) line="$rest" ;;
-      idyll) line="idyll run . -- $rest" ;;
-      *) line="meadow run . -- $cmd $rest" ;;
+      idyll) line="idyll run --release . -- $rest" ;;
+      *) line="idyll run --release . -- $cmd $rest" ;;
     esac
     note "start $id: $line"
     echo "$id" > /home/jobs/running

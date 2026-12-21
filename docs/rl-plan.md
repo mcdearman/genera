@@ -5,11 +5,11 @@ order they can be done. Each says what it needs and how it is checked.
 
 ## What exists
 
-- **A generator of our own** (`src/Dit.mw`, `src/Flow.mw`): a 32.6M-parameter
+- **A generator of our own** (`src/Dit.idl`, `src/Flow.idl`): a 32.6M-parameter
   class-conditional flow DiT trained on 266k Open Images photos at 64 px. It is
   small and cheap (one A100 at ~620 images/s), so it is the right place to
   prove the RL machinery before spending GPU hours on a large model.
-- **An open-weights generator** (`src/Qwen*.mw`): Qwen-Image, 20B, matching
+- **An open-weights generator** (`src/Qwen*.idl`): Qwen-Image, 20B, matching
   diffusers end to end, 1024 px in ~43 s on an A100. Its sibling
   Qwen-Image-Edit (Apache 2.0) is an instruction editor with the same
   transformer, which can be the supervised editing base instead of training
@@ -51,9 +51,9 @@ On Genera's own DiT, where a step costs milliseconds:
   preservation task. Pass criterion: reward rises, KL stays bounded, samples
   still look like the class.
 
-**Status (2026-12-19): built and run on CPU** (`src/Grpo.mw`, `meadow run . --
+**Status (2026-12-19): built and run on CPU** (`src/Grpo.idl`, `idyll run . --
 rl configs/rl-cpu.json`). The SDE is Flow-GRPO's, mapped to Genera's t (the
-derivation is at the top of `Grpo.mw`; its step agrees with Flow-GRPO's code
+derivation is at the top of `Grpo.idl`; its step agrees with Flow-GRPO's code
 to 4e-7), with tests for Euler at zero noise, the ODE's marginals on a
 Gaussian whose velocity is exact, the log-density, advantages, the KL and the
 clipping. From `learn-cpu` (1.3M parameters, 32 px) with the reward "left half
@@ -67,7 +67,7 @@ at beta 1. `configs/rl-dit-s-64.json` is the same on the GPU checkpoint.
 
 ## 3. Rewards that can be checked automatically
 
-In Meadow, on tensors, each with tests:
+In Idyll (first written in Meadow), on tensors, each with tests:
 
 - **Preservation**: change outside the edit mask (masked MSE/PSNR in pixels;
   in latents for speed).
@@ -81,8 +81,8 @@ In Meadow, on tensors, each with tests:
   mask), each with its exact target and mask, so every reward above has a
   ground truth.
 
-The pixel rewards and the synthetic tasks are in `src/Rewards.mw` and
-`src/EditTasks.mw` (`meadow run . -- edit-tasks <dataset dir> <out dir>
+The pixel rewards and the synthetic tasks are in `src/Rewards.idl` and
+`src/EditTasks.idl` (`idyll run . -- edit-tasks <dataset dir> <out dir>
 <count> [seed]`); PSNR and SSIM match scikit-image within 2e-6
 (`tools/parity/rewards.py`). Perceptual similarity is still to come.
 

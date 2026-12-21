@@ -1,5 +1,5 @@
-"""Reference fixtures for Genera's Qwen-Image text encoder (src/QwenText.mw)
-and its tokenizer (src/Bpe.mw).
+"""Reference fixtures for Genera's Qwen-Image text encoder (src/QwenText.idl)
+and its tokenizer (src/Bpe.idl).
 
 Run from the repository root:
 

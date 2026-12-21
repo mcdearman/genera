@@ -1,5 +1,5 @@
 # Localized Narratives -> `image id <TAB> caption`, lightly cleaned (see
-# src/Captions.mw). Usage:
+# src/Captions.idl). Usage:
 #   perl tools/narratives.pl <available ids file, or -> < narratives.jsonl
 # The ids file has one Open Images id per line (a header line is ignored);
 # with `-`, every image is kept. Captions stay JSON-escaped, as the source

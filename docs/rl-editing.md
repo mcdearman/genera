@@ -46,7 +46,7 @@ the ODE, so each step is a Gaussian with a log-probability. That log-probability
 is a sum over pixels or latent patches, which matters for critiques below.
 
 **Edit operations** (for 3D and scenes). The model writes the edit as a short
-program against a scene API in Meadow: extrude, bevel, move a bone, set a
+program against a scene API in Idyll: extrude, bevel, move a bone, set a
 material. That keeps the action space small, every edit inspectable and
 undoable, and the output tokens instead of vertices. This needs the model to
 generate text or code, which the unified model is meant to do.

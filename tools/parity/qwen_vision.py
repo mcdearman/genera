@@ -1,5 +1,5 @@
-"""Reference fixtures for Genera's Qwen2.5-VL vision tower (src/QwenVision.mw)
-and for the text encoder run with an image (src/QwenText.mw), as
+"""Reference fixtures for Genera's Qwen2.5-VL vision tower (src/QwenVision.idl)
+and for the text encoder run with an image (src/QwenText.idl), as
 Qwen-Image-Edit's pipeline runs them.
 
 Run from the repository root:

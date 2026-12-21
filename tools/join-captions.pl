@@ -1,4 +1,4 @@
-# The caption dataset's selection (see src/Captions.mw):
+# The caption dataset's selection (see src/Captions.idl):
 #   perl tools/join-captions.pl <narratives.tsv> <labels.tsv> <extra> <count>
 # Every image with a narrative, plus `extra` images that have only labels (-1:
 # all of them), sorted by id (Open Images ids are random hex, so any run of

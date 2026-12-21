@@ -5,7 +5,7 @@
 
 Genera's run must have used the same source and instruction, e.g.
 
-  meadow run . -- edit <dir> <source.png> <out dir>/genera-1step.png "<instruction>" steps=1 dump=<out dir>/parts.safetensors vision32=1
+  idyll run . -- edit <dir> <source.png> <out dir>/genera-1step.png "<instruction>" steps=1 dump=<out dir>/parts.safetensors vision32=1
 
 which writes <parts> (cond, uncond, image_latents), <stem>-text.safetensors
 (pixels, grid, image_embeds[, image_embeds_f32], input_ids, and the text

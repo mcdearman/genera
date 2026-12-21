@@ -2,7 +2,7 @@
 --
 --   idyll run . -- serve <weights dir> [port=8770] [host=127.0.0.1]
 --                         [edit=<Qwen-Image-Edit dir>] [state=runs/server]
---                         [runner=meadow run . --]
+--                         [runner=idyll run --release . --]
 --
 -- A small JSON API: submit a job (generate an image from a prompt, or edit
 -- an image with an instruction), poll how it stands, fetch the image it made,
@@ -10,7 +10,7 @@
 --
 -- The server itself never touches the GPU. Each job runs as a command of its
 -- own, one at a time, `generate` or `edit` through `runner` (Genera's own
--- commands, which run through Meadow until IdyllTorch is out), with its
+-- commands, `idyll run --release . --`), with its
 -- output written to the job's log, which is where its progress is read from.
 -- So the server answers at once while a job is running, a job that fails
 -- cannot take the server with it, and a job can be cancelled by stopping its
@@ -94,7 +94,7 @@ configOf args =
     port = portOf options,
     host = optionOf options "host" "127.0.0.1",
     state = absolute dir (optionOf options "state" "runs/server"),
-    runner = optionOf options "runner" "meadow run . --",
+    runner = optionOf options "runner" "idyll run --release . --",
     dir = dir
   }
 
@@ -536,7 +536,7 @@ command : List String -> () ! {Console, Process, Fs, Time, Abort, Div}
 command args =
   let cfg = configOf args in
   if S.isEmpty cfg.weights then
-    putStrLn "usage: idyll run . -- serve <weights dir> [port] [host=127.0.0.1] [edit=<Qwen-Image-Edit dir>] [state=runs/server] [runner=meadow run . --]"
+    putStrLn "usage: idyll run . -- serve <weights dir> [port] [host=127.0.0.1] [edit=<Qwen-Image-Edit dir>] [state=runs/server] [runner=idyll run --release . --]"
   else
     let u = createDirAll (jobsDir cfg) in
     case Http.listen cfg.host cfg.port of

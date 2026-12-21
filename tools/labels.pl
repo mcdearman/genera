@@ -1,7 +1,7 @@
-# Short captions from Open Images' verified labels (see src/Captions.mw):
+# Short captions from Open Images' verified labels (see src/Captions.idl):
 #   perl tools/labels.pl <names.tsv> <ids file, or -> <max labels> <temp file> < labels.csv
 # names.tsv: `label id <TAB> phrase <TAB> 1 if curated` ("a dog", "grass"),
-# where curated labels are src/Categories.mw's everyday ones; the ids file: the
+# where curated labels are src/Categories.idl's everyday ones; the ids file: the
 # images wanted, one per line (with `-`, all). The labels CSV (ImageID, Source,
 # LabelName, Confidence), sorted by image, comes on stdin. Prints
 # `image id <TAB> a photo of a frisbee, a dog and grass`: at most `max labels`

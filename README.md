@@ -1,8 +1,9 @@
 # Genera
 
 Generative models for images, and later 3D models and renderable scenes,
-written in [Meadow](https://github.com/meadow-lang/meadow) on PyTorch through
-[MeadowTorch](https://github.com/meadow-lang/MeadowTorch).
+written in [Idyll](https://github.com/idyll-org/Idyll) on PyTorch through
+[IdyllTorch](https://github.com/mcdearman/IdyllTorch). (Genera was first
+written in Meadow; [docs/idyll-port.md](docs/idyll-port.md) records the port.)
 
 The first stage is a class-conditional image generator trained from scratch on
 photos of everyday objects, animals, food, places and actions.
@@ -25,29 +26,29 @@ generators share, at a size one GPU trains:
 - **Classifier-free guidance**: 10% of labels are dropped in training.
 - **EMA weights**, warmup, gradient clipping and horizontal flips.
 
-`src/Dit.mw` is the network, `src/Flow.mw` the objective and sampler,
-`src/Train.mw` the training loop.
+`src/Dit.idl` is the network, `src/Flow.idl` the objective and sampler,
+`src/Train.idl` the training loop.
 
 ## Open weights: Qwen-Image
 
 Genera also runs [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image)
-(Apache 2.0, ungated), a 20B text-to-image model, through its own Meadow
+(Apache 2.0, ungated), a 20B text-to-image model, through its own Idyll
 ports of each part. Each part matches diffusers and transformers on tiny
 random-weight models (`tools/parity/`), and the whole pipeline matches
 diffusers' `QwenImagePipeline` to within 1/255 from the same seed:
 
 | file                  | what it is                                                        |
 | --------------------- | ----------------------------------------------------------------- |
-| `src/Bpe.mw`          | Qwen2's byte-level BPE tokenizer (`src/Unicode.mw`: its tables)    |
-| `src/QwenText.mw`     | Qwen2.5-VL's language model as the text encoder, with the prompt template |
-| `src/QwenDit.mw`      | the 20B MMDiT: 60 dual-stream blocks, 3-axis rotary positions      |
-| `src/QwenVae.mw`      | the 16-channel VAE (Wan-style causal 3D convs, run on one frame)   |
-| `src/QwenSchedule.mw` | the shifted flow-matching schedule, latent packing, true CFG       |
-| `src/QwenImage.mw`    | the pipeline and the `generate` command                            |
-| `src/Hub.mw`          | Hugging Face checkpoint layouts (sharded safetensors with an index) |
+| `src/Bpe.idl`         | Qwen2's byte-level BPE tokenizer (`src/Unicode.idl`: its tables)    |
+| `src/QwenText.idl`    | Qwen2.5-VL's language model as the text encoder, with the prompt template |
+| `src/QwenDit.idl`     | the 20B MMDiT: 60 dual-stream blocks, 3-axis rotary positions      |
+| `src/QwenVae.idl`     | the 16-channel VAE (Wan-style causal 3D convs, run on one frame)   |
+| `src/QwenSchedule.idl` | the shifted flow-matching schedule, latent packing, true CFG       |
+| `src/QwenImage.idl`   | the pipeline and the `generate` command                            |
+| `src/Hub.idl`         | Hugging Face checkpoint layouts (sharded safetensors with an index) |
 
 ```sh
-meadow run . -- generate /path/to/Qwen-Image out.png "a red fox in the snow" size=1024 steps=30 cfg=4.0 seed=1
+idyll run . -- generate /path/to/Qwen-Image out.png "a red fox in the snow" size=1024 steps=30 cfg=4.0 seed=1
 ```
 
 On an A100-80GB in bf16, a 1024 px image takes about 43 s for 30 steps with
@@ -63,12 +64,12 @@ the noise tokens.
 
 | file                  | what it is                                                        |
 | --------------------- | ----------------------------------------------------------------- |
-| `src/QwenVision.mw`   | Qwen2.5-VL's vision tower (window attention, 2-D rope, merger) and image processor |
-| `src/Resample.mw`     | Pillow's bicubic and Lanczos resize, to the bit                   |
-| `src/QwenEdit.mw`     | the edit pipeline and the `edit` command                          |
+| `src/QwenVision.idl`  | Qwen2.5-VL's vision tower (window attention, 2-D rope, merger) and image processor |
+| `src/Resample.idl`    | Pillow's bicubic and Lanczos resize, to the bit                   |
+| `src/QwenEdit.idl`    | the edit pipeline and the `edit` command                          |
 
 ```sh
-meadow run . -- edit /path/to/Qwen-Image-Edit source.png out.png "make the sky purple" steps=50 cfg=4.0 seed=1
+idyll run . -- edit /path/to/Qwen-Image-Edit source.png out.png "make the sky purple" steps=50 cfg=4.0 seed=1
 ```
 
 ## The app
@@ -79,7 +80,7 @@ drawn by Mira's renderer. It talks to Genera's server, which runs the
 generator wherever the GPU is:
 
 ```sh
-meadow run . -- serve /path/to/Qwen-Image 8770     # the server (or: cd app && cargo run -p genera-mock)
+idyll run . -- serve /path/to/Qwen-Image 8770      # the server (or: cd app && cargo run -p genera-mock)
 cd app && cargo run --release -p genera-app        # the app
 ```
 
@@ -90,7 +91,7 @@ the Android build and what is still missing.
 
 `collect` builds it from [Open Images V7](https://storage.googleapis.com/openimages/web/index.html):
 nine million Flickr photos under CC BY 2.0, with labels people have verified.
-`src/Categories.mw` picks 369 categories in ten groups: animals, food,
+`src/Categories.idl` picks 369 categories in ten groups: animals, food,
 household items, objects, clothing, vehicles, places, nature, actions (running,
 cooking, surfing, hugging…) and people. All of them are Open Images labels, and
 the collector reports any it can't find. It takes up to
@@ -106,28 +107,38 @@ image metadata records per image id.
 
 ## Running it
 
-You need Meadow built from source (`scripts/install.sh` in a Meadow checkout),
-a C++20 compiler, curl and ImageMagick. You also need MeadowTorch checked out
-**beside this repository** as `../MeadowTorch`, with its shim built against a
-libtorch:
+You need Idyll's driver built from source
+(`cargo build --release --manifest-path idyll-driver/Cargo.toml --bin idyll`
+in an [Idyll](https://github.com/idyll-org/Idyll) checkout, as its
+`scripts/install.sh` does), and `meadow` on the PATH, whose runtime Idyll's
+programs run on. You also need a C++20 compiler, curl and ImageMagick, and
+IdyllTorch checked out **beside this repository** as `../IdyllTorch`, with its
+shim built against a libtorch:
 
 ```sh
-git clone https://github.com/meadow-lang/MeadowTorch ../MeadowTorch
-LIBTORCH=/path/to/libtorch ../MeadowTorch/shim/build.sh install
+git clone https://github.com/mcdearman/IdyllTorch ../IdyllTorch
+LIBTORCH=/path/to/libtorch ../IdyllTorch/shim/build.sh install
 ```
 
-Then:
+Then (`idyll test` runs every module's tests, each in its own process of
+2-3 GB, one per core: `taskset -c 0,1 idyll test` keeps it to two):
 
 ```sh
-meadow test                                                     # unit tests (CPU)
-meadow run . -- collect configs/collect-trial.json             # 120 photos, a few seconds
-meadow run . -- train configs/smoke-cpu.json                    # a 40-step check on CPU
-meadow run . -- collect configs/collect-openimages.json         # the real dataset (up to ~148k photos)
-meadow run . -- train configs/dit-s-64.json                     # train, or resume a run
-meadow run . -- sample runs/dit-s-64 16 dog "hot air balloon"   # images of named classes
-meadow run . -- rl configs/rl-cpu.json                          # GRPO on a toy reward, from runs/learn-cpu
-meadow run . -- classes data/openimages-128                     # the class names
+idyll test Nn                                                   # one module's unit tests (CPU)
+idyll run . -- collect configs/collect-trial.json               # 120 photos, a few seconds
+idyll run . -- train configs/smoke-cpu.json                     # a 40-step check on CPU
+idyll run . -- collect configs/collect-openimages.json          # the real dataset (up to ~148k photos)
+idyll run . -- train configs/dit-s-64.json                      # train, or resume a run
+idyll run . -- sample runs/dit-s-64 16 dog "hot air balloon"    # images of named classes
+idyll run . -- rl configs/rl-cpu.json                           # GRPO on a toy reward, from runs/learn-cpu
+idyll run . -- classes data/openimages-128                      # the class names
 ```
+
+`idyll run . --` builds and runs the bytecode build, which takes about 80 s to
+start. For long runs, `idyll run --release . --` runs a native build instead
+(about 10 minutes to compile the first time, then about 35 s to start, and
+faster), and `target/release/native/Genera <command>` runs that build with no
+start-up at all.
 
 A run writes `runs/<name>/metrics.jsonl`, sample grids in `samples/`, and
 `checkpoint.safetensors`, which holds the weights and their EMA. Running the
@@ -139,7 +150,7 @@ same config again resumes from the checkpoint.
 cloud sessions that develop Genera can only make HTTPS requests. `up` uploads
 a startup script (`tools/jarvis-bootstrap.sh`, filled in with the branch and a
 random token) that clones this repository from GitHub and starts
-`tools/jarvis-agent.sh`. The agent installs Meadow and MeadowTorch, pulls the
+`tools/jarvis-agent.sh`. The agent installs Idyll and IdyllTorch, pulls the
 branch every minute, runs the jobs listed in `jarvis/jobs.txt` that have not
 run yet, and serves its logs and runs on port 6006 under the token. It needs
 the API key in `JARVIS_API_KEY` or `JL_API_KEY`.
@@ -166,52 +177,52 @@ The next model: a 252M-parameter **text-conditioned MMDiT on Qwen-Image's VAE
 latents at 256 px**, trained from scratch on Open Images photos with
 human-spoken captions, sized for about 30-35 hours of one A100-80GB.
 
-- **Data** (`src/Captions.mw`, `tools/*.pl`): every Open Images training
+- **Data** (`src/Captions.idl`, `tools/*.pl`): every Open Images training
   photo that [Localized Narratives](https://google.github.io/localized-narratives/)
   (CC BY 4.0) describes, 503,050 of them, all among the 1.74M the public
   bucket serves, with 506,070 narratives after light cleaning (35 words on
   average). Each photo also gets a label caption from its verified labels
   ("a photo of a dog, grass and a frisbee"), used for 20% of samples. 256 px
   center crops in uint8 shards with their ids, captions beside each shard.
-- **Latents** (`src/Latents.mw`): Qwen-Image's 16-channel VAE, (16, 32, 32)
+- **Latents** (`src/Latents.idl`): Qwen-Image's 16-channel VAE, (16, 32, 32)
   per image in bfloat16, normalized per channel, plus the latents of the
   mirrored image: mirroring a latent is 41% (of its RMS) away from encoding the
   mirrored photo, measured on real weights, so flips are encoded. Narratives
   are tokenized as written and with left and right swapped, for the mirrors.
-- **Text** (`src/TextEncoder.mw`): Qwen2.5-1.5B (Apache 2.0), frozen, run
+- **Text** (`src/TextEncoder.idl`): Qwen2.5-1.5B (Apache 2.0), frozen, run
   online in bfloat16; the states after 21 of its 28 layers, up to 128 tokens.
-- **Model** (`src/LatentDit.mw`): dual-stream blocks with joint attention
+- **Model** (`src/LatentDit.idl`): dual-stream blocks with joint attention
   (SD3's MMDiT), patch 2 (256 image tokens), adaLN-Zero from the timestep and
   the pooled caption, 2D rope on image tokens and none on text, QK-norm,
   SwiGLU; dim 768, depth 12, 12 heads.
-- **Objective** (`src/LatentFlow.mw`): rectified flow with v-prediction,
+- **Objective** (`src/LatentFlow.idl`): rectified flow with v-prediction,
   logit-normal times with a resolution shift (1 at 256 px), 10% of captions
   dropped for guidance; Euler sampling with CFG.
-- **Training** (`src/TrainT2I.mw`): bf16 autocast over fp32 weights, AdamW
+- **Training** (`src/TrainT2I.idl`): bf16 autocast over fp32 weights, AdamW
   with warmup through `setLearningRate`, gradient clipping, EMA, micro-batches,
   `saveWeights` checkpoints, resume, sample grids decoded by the VAE.
 
 ```sh
-meadow run . -- captions configs/collect-captions-256.json        # photos and captions
-meadow run . -- tokenize data/captions-256 /home/hf/Qwen2.5-1.5B   # caption token ids
-meadow run . -- latents data/captions-256 /home/hf/Qwen-Image/vae  # VAE latents (GPU)
-meadow run . -- train-t2i configs/t2i-250m-256.json                # train, or resume
-meadow run . -- t2i runs/t2i-250m-256 out.png "a red fox in the snow" steps=30 cfg=4.0 seed=1
-meadow run . -- t2i-params configs/t2i-250m-256.json               # the model's size
+idyll run . -- captions configs/collect-captions-256.json         # photos and captions
+idyll run . -- tokenize data/captions-256 /home/hf/Qwen2.5-1.5B    # caption token ids
+idyll run . -- latents data/captions-256 /home/hf/Qwen-Image/vae   # VAE latents (GPU)
+idyll run . -- train-t2i configs/t2i-250m-256.json                 # train, or resume
+idyll run . -- t2i runs/t2i-250m-256 out.png "a red fox in the snow" steps=30 cfg=4.0 seed=1
+idyll run . -- t2i-params configs/t2i-250m-256.json                # the model's size
 ```
 
 On a CPU, the same pipeline runs end to end on 384 validation photos at
 128 px with a tiny random Qwen2 (and the real VAE, 254 MB):
 
 ```sh
-meadow run . -- captions configs/captions-trial.json
-meadow run . -- text-model data/tiny-qwen2       # then copy vocab.json, merges.txt and
+idyll run . -- captions configs/captions-trial.json
+idyll run . -- text-model data/tiny-qwen2        # then copy vocab.json, merges.txt and
                                                  # tokenizer_config.json of Qwen2.5 into it
 mkdir -p data/qwen-image-vae && for f in config.json diffusion_pytorch_model.safetensors; do
   curl -sfL https://huggingface.co/Qwen/Qwen-Image/resolve/main/vae/$f -o data/qwen-image-vae/$f; done
-meadow run . -- tokenize data/captions-trial data/tiny-qwen2
-meadow run . -- latents data/captions-trial data/qwen-image-vae
-meadow run . -- train-t2i configs/t2i-cpu.json   # 800 steps, about 2 minutes on 4 cores
+idyll run . -- tokenize data/captions-trial data/tiny-qwen2
+idyll run . -- latents data/captions-trial data/qwen-image-vae
+idyll run . -- train-t2i configs/t2i-cpu.json    # 800 steps, about 2 minutes on 4 cores
 ```
 
 ### The GPU plan
@@ -222,14 +233,14 @@ of latents; and about 40 GB of host memory, where training keeps the
 latents):
 
 ```
-t2i-fetch-1 now pip install -q -U huggingface_hub hf_transfer && HF_HUB_ENABLE_HF_TRANSFER=1 python -c "from huggingface_hub import snapshot_download as s; print(s('Qwen/Qwen2.5-1.5B', local_dir='/home/hf/Qwen2.5-1.5B', allow_patterns=['*.json','*.txt','*.safetensors']))" && meadow run . -- text-check /home/hf/Qwen2.5-1.5B "The capital of France is" && python tools/parity/qwen2_text.py /home/hf/Qwen2.5-1.5B "The capital of France is"
-t2i-captions-1 sh meadow run . -- captions configs/collect-captions-256.json
-t2i-tokenize-1 sh seq 0 7 | xargs -P 8 -I{} meadow run . -- tokenize data/captions-256 /home/hf/Qwen2.5-1.5B part={}/8
-t2i-latents-1 sh meadow run . -- latents data/captions-256 /home/hf/Qwen-Image/vae batch=64 flips=1
-t2i-probe-1 sh meadow run . -- train-t2i configs/t2i-250m-256-probe.json
+t2i-fetch-1 now pip install -q -U huggingface_hub hf_transfer && HF_HUB_ENABLE_HF_TRANSFER=1 python -c "from huggingface_hub import snapshot_download as s; print(s('Qwen/Qwen2.5-1.5B', local_dir='/home/hf/Qwen2.5-1.5B', allow_patterns=['*.json','*.txt','*.safetensors']))" && idyll run --release . -- text-check /home/hf/Qwen2.5-1.5B "The capital of France is" && python tools/parity/qwen2_text.py /home/hf/Qwen2.5-1.5B "The capital of France is"
+t2i-captions-1 sh idyll run --release . -- captions configs/collect-captions-256.json
+t2i-tokenize-1 sh idyll build --release . && seq 0 7 | xargs -P 8 -I{} target/release/native/Genera tokenize data/captions-256 /home/hf/Qwen2.5-1.5B part={}/8
+t2i-latents-1 sh idyll run --release . -- latents data/captions-256 /home/hf/Qwen-Image/vae batch=64 flips=1
+t2i-probe-1 sh idyll run --release . -- train-t2i configs/t2i-250m-256-probe.json
 t2i-mem-1 now until grep -q '"step":100,' runs/t2i-probe/metrics.jsonl 2>/dev/null; do sleep 20; done; nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv; free -g
-t2i-train-1 sh meadow run . -- train-t2i configs/t2i-250m-256.json
-t2i-sample-1 sh meadow run . -- t2i runs/t2i-250m-256 runs/t2i-250m-256/samples/fox.png "A red fox sitting in the snow, and in the background there are trees." seed=1
+t2i-train-1 sh idyll run --release . -- train-t2i configs/t2i-250m-256.json
+t2i-sample-1 sh idyll run --release . -- t2i runs/t2i-250m-256 runs/t2i-250m-256/samples/fox.png "A red fox sitting in the snow, and in the background there are trees." seed=1
 ```
 
 | step | work | estimate | cost at $1.49/h |
@@ -273,39 +284,39 @@ buys (35 h at 245/s is 120k steps).
 
 | file                    | what it does                                           |
 | ----------------------- | ------------------------------------------------------ |
-| `src/Main.mw`           | the commands                                           |
-| `src/Categories.mw`     | the categories the dataset is made of                  |
-| `src/Collect.mw`        | building the dataset from Open Images                  |
-| `src/Data.mw`           | loading it, and drawing batches                        |
-| `src/Dit.mw`            | the diffusion transformer                              |
-| `src/Flow.mw`           | rectified flow: the loss and the sampler               |
-| `src/Train.mw`          | training, checkpoints, sampling a run                  |
-| `src/Grpo.mw`           | RL: SDE sampling with log-probabilities, GRPO update   |
-| `src/Nn.mw`             | tensor helpers MeadowTorch has no single call for      |
-| `src/Safetensors.mw`    | `.safetensors` files and their metadata                |
-| `src/Images.mw`         | writing PNG grids                                      |
+| `src/Main.idl`          | the commands                                           |
+| `src/Categories.idl`    | the categories the dataset is made of                  |
+| `src/Collect.idl`       | building the dataset from Open Images                  |
+| `src/Data.idl`          | loading it, and drawing batches                        |
+| `src/Dit.idl`           | the diffusion transformer                              |
+| `src/Flow.idl`          | rectified flow: the loss and the sampler               |
+| `src/Train.idl`         | training, checkpoints, sampling a run                  |
+| `src/Grpo.idl`          | RL: SDE sampling with log-probabilities, GRPO update   |
+| `src/Nn.idl`            | tensor helpers IdyllTorch has no single call for       |
+| `src/Safetensors.idl`   | `.safetensors` files and their metadata                |
+| `src/Images.idl`        | writing PNG grids                                      |
 | `tools/jarvis.sh`       | training on Jarvis Labs                                |
-| `src/Captions.mw`       | the caption dataset, and tokenizing it                 |
-| `src/TextEncoder.mw`    | Qwen2.5-1.5B as the frozen text encoder                |
-| `src/Latents.mw`        | VAE latents of the shards, and training batches        |
-| `src/LatentDit.mw`      | the text-to-image MMDiT                                |
-| `src/LatentFlow.mw`     | rectified flow in latent space: loss and sampler       |
-| `src/TrainT2I.mw`       | text-to-image training, checkpoints, `t2i`             |
+| `src/Captions.idl`      | the caption dataset, and tokenizing it                 |
+| `src/TextEncoder.idl`   | Qwen2.5-1.5B as the frozen text encoder                |
+| `src/Latents.idl`       | VAE latents of the shards, and training batches        |
+| `src/LatentDit.idl`     | the text-to-image MMDiT                                |
+| `src/LatentFlow.idl`    | rectified flow in latent space: loss and sampler       |
+| `src/TrainT2I.idl`      | text-to-image training, checkpoints, `t2i`             |
 
-## What MeadowTorch does not have yet
+## What IdyllTorch does not have yet
 
-These have been requested upstream. Genera works around them for now, and
-each workaround is marked where it is used:
+Genera works around these for now, and each workaround is marked where it is
+used:
 
-- **An optimizer's state.** A resumed run starts AdamW's moments afresh.
-- **String metadata in `saveWeights`.** `Safetensors.save` has MeadowTorch
+- **String metadata in `saveWeights`.** `Safetensors.save` has IdyllTorch
   write the tensors, then writes the header again with the metadata in front
   of them (one copy of the file, by `tail`).
-- **`permute`.** Composed from transposes in `Nn.mw`.
+- **Linear-time lists into tensors.** `T.fromInts` copies its list in
+  quadratic time, so `Nn.int64s` goes through the bytes instead.
 
 Training keeps the dataset on the GPU as uint8 and runs the forward pass and
 loss under bf16 autocast on CUDA (`"precision"` in a config's `train`:
 `bf16`, `tf32` or `fp32`), with float32 weights, optimizer and EMA. The
 learning rate is set on the optimizer for warmup, and checkpoints are written
 from C: DiT-S's two copies of its weights in about 0.3 s, where they took two
-minutes through Meadow lists.
+minutes through lists.

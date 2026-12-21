@@ -1,4 +1,4 @@
-"""Reference values for src/Rewards.mw, from scikit-image and scipy.
+"""Reference values for src/Rewards.idl, from scikit-image and scipy.
 
 Makes a few small image pairs in [-1, 1] (not square, of different kinds of
 difference) and masks, and saves them with the reference values:

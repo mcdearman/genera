@@ -1,4 +1,4 @@
-"""End-to-end check of `meadow run . -- edit` against diffusers'
+"""End-to-end check of `idyll run . -- edit` against diffusers'
 QwenImageEditPipeline.
 
 Builds a complete, tiny Qwen-Image-Edit with random weights: the real
@@ -11,7 +11,7 @@ the CPU in float32, and writes the result to <dir>/reference.png. Then run
 Genera on the same directory and compare:
 
   /home/user/torchvenv/bin/python tools/parity/qwen_edit_pipeline.py <dir>
-  meadow run . -- edit <dir> <dir>/source.png <dir>/genera.png "<instruction>" steps=4 seed=7 width=256 height=256 dump=<dir>/genera_parts.safetensors
+  idyll run . -- edit <dir> <dir>/source.png <dir>/genera.png "<instruction>" steps=4 seed=7 width=256 height=256 dump=<dir>/genera_parts.safetensors
   /home/user/torchvenv/bin/python tools/parity/qwen_edit_pipeline.py <dir> --compare
 
 Two things are set up so the reference computes what the port does:
@@ -191,7 +191,7 @@ def build(out, source_size=(1024, 1024)):
     levels = np.abs((image * 255).round() - (flat * 255).round())
     print(f"3-D vs 1-D image positions: max diff {levels.max():.0f} of 255, mean {levels.mean():.2f}")
     print(f"reference written to {out}; now run:")
-    print(f'  meadow run . -- edit {out} {out}/source.png {out}/genera.png "{INSTRUCTION}" steps={STEPS} seed={SEED} cfg={CFG} width={OUT_SIZE} height={OUT_SIZE} dump={out}/genera_parts.safetensors')
+    print(f'  idyll run . -- edit {out} {out}/source.png {out}/genera.png "{INSTRUCTION}" steps={STEPS} seed={SEED} cfg={CFG} width={OUT_SIZE} height={OUT_SIZE} dump={out}/genera_parts.safetensors')
     return tokenizer
 
 
