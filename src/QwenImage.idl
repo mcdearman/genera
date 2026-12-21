@@ -1,0 +1,215 @@
+-- QwenImage: text-to-image with Qwen-Image's open weights (Apache 2.0), run
+-- by Genera's own ports of its parts:
+--
+--   prompt --Bpe, QwenText--> text states --QwenDit + QwenSchedule--> latents
+--          --QwenVae--> image
+--
+-- as diffusers' `QwenImagePipeline` does it: the prompt in Qwen's chat
+-- template through Qwen2.5-VL's language model; Euler steps down the shifted
+-- sigma schedule with true classifier-free guidance against a negative prompt;
+-- the latents denormalized and decoded by the VAE.
+--
+-- The three networks do not fit a GPU together comfortably in bf16 (16.6 GB,
+-- 41 GB and 0.25 GB of weights, plus activations at 1024 px), so each is
+-- loaded inside its own scope and freed before the next: the text encoder
+-- answers only the prompt embeddings, the transformer only the final latents.
+--
+--   idyll run . -- generate <weights dir> <out.png> <prompt> [key=value...]
+--
+-- with keys size (1024; a multiple of 16), steps (30), cfg (4.0), seed (0),
+-- negative (" ") and max_tokens (512). The weights directory is a local copy
+-- of https://huggingface.co/Qwen/Qwen-Image (`tokenizer/`, `text_encoder/`,
+-- `transformer/`, `vae/`, `scheduler/`).
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.String as S
+use Std.Json as Json
+use Std.Time as Time
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Tuple (fst, snd)
+use Std.Exn (Exn)
+use Torch as T
+use Torch (Tensor, Device, Dtype)
+use Fields as J
+use Bpe as Bpe
+use QwenText as QwenText
+use QwenDit as QwenDit
+use QwenVae as QwenVae
+use QwenSchedule as Schedule
+use Images as Images
+
+@pub
+record Settings = { size : Int, steps : Int, cfg : Float, seed : Int, negative : String, maxTokens : Int }
+
+-- The value of `key=...` among `options`, or `fallback`.
+@pub
+optionValue : List String -> String -> String -> String
+optionValue options key fallback = case L.find (\(o : String) -> S.startsWith (key ++ "=") o) options of
+  Just o -> S.drop o (S.byteLength key + 1)
+  Nothing -> fallback
+
+@pub
+optionInt : List String -> String -> Int -> Int
+optionInt options key fallback = case S.toInt (optionValue options key "") of
+  Just n -> n
+  Nothing -> fallback
+
+@pub
+optionFloat : List String -> String -> Float -> Float
+optionFloat options key fallback = case Json.parse (optionValue options key "") of
+  Ok j -> (case Json.asFloat j of { Just x -> x; Nothing -> fallback })
+  Err why -> fallback
+
+@pub
+settingsOf : List String -> Settings ! Abort
+settingsOf options =
+  let size = optionInt options "size" 1024 in
+  if size % 16 != 0 then abort ("generate: size " ++ S.fromInt size ++ " is not a multiple of 16")
+  else Settings {
+    size = size,
+    steps = optionInt options "steps" 30,
+    cfg = optionFloat options "cfg" 4.0,
+    seed = optionInt options "seed" 0,
+    negative = optionValue options "negative" " ",
+    maxTokens = optionInt options "max_tokens" 512
+  }
+
+say : String -> () ! Console
+say line = putStrLn ("generate: " ++ line)
+
+-- A line saying what took the time since `started`.
+took : String -> Int -> () ! {Console, Time}
+took what started = say (what ++ " (" ++ Time.formatNanos (monotonic () - started) ++ ")")
+
+-- The prompt's and the negative prompt's text states, kept.
+@terminating
+prompts : String -> String -> Settings -> Dtype -> Device -> Bool -> (Tensor, Tensor) ! {T.Torch, Fs, Console, Time, Abort}
+prompts dir prompt settings dtype device guided =
+  if False then prompts dir prompt settings dtype device guided else
+  T.scope (\(u : ()) ->
+    let t0 = monotonic () in
+    let tok = Bpe.load (dir ++ "/tokenizer") in
+    let a = took "tokenizer" t0 in
+    let t1 = monotonic () in
+    let text = QwenText.load (dir ++ "/text_encoder") dtype device in
+    let b = took "text encoder loaded" t1 in
+    let encoded = QwenText.encodePrompt text tok settings.maxTokens prompt in
+    let c = fst encoded in
+    let d = say ("prompt: " ++ S.fromInt (snd encoded) ++ " tokens") in
+    let un = if guided then fst (QwenText.encodePrompt text tok settings.maxTokens settings.negative) else c in
+    (T.keep c, T.keep un))
+
+-- What every denoising step uses.
+record Run = {
+  dit : QwenDit.Model,
+  condRope : QwenDit.Ropes,
+  uncondRope : QwenDit.Ropes,
+  cond : Tensor,
+  uncond : Tensor,
+  sigmas : Vector Float,
+  guided : Bool,
+  scale : Float,
+  runDtype : Dtype,
+  runDevice : Device
+}
+
+-- One step from the latents `z` at sigma i.
+@terminating
+denoise : Run -> Int -> Tensor -> Tensor ! T.Torch
+denoise run i z =
+  if False then denoise run i z else
+  T.scope (\(u : ()) ->
+    let sigma = V.getOr 0.0 run.sigmas i in
+    let next = V.getOr 0.0 run.sigmas (i + 1) in
+    let t = T.cast run.runDtype (T.to run.runDevice (T.full (1 :: Nil) sigma)) in
+    let v = QwenDit.forwardWith run.dit run.condRope z run.cond t in
+    let velocity = if run.guided then Schedule.guide run.scale v (QwenDit.forwardWith run.dit run.uncondRope z run.uncond t) else v in
+    -- The scheduler steps in float32 and stores back in the latents'
+    -- dtype, as diffusers' does.
+    T.keep (T.cast run.runDtype (Schedule.step sigma next (T.cast T.Float32 velocity) (T.cast T.Float32 z))))
+
+@terminating
+denoiseFrom : Run -> Int -> Int -> Tensor -> Tensor ! {T.Torch, Console}
+denoiseFrom run i steps z =
+  if i >= steps then z
+  else
+    let out = denoise run i z in
+    let u = if (i + 1) % 10 == 0 then say ("step " ++ S.fromInt (i + 1)) else () in
+    denoiseFrom run (i + 1) steps out
+
+-- The final latents (1, 16, size / 8, size / 8).
+@terminating
+sampleLatents : String -> Settings -> Dtype -> Device -> Tensor -> Tensor -> Tensor ! {T.Torch, Fs, Console, Time, Abort}
+sampleLatents dir settings dtype device cond uncond =
+  if False then sampleLatents dir settings dtype device cond uncond else
+  let latentSize = settings.size / 8 in
+  let patches = latentSize / 2 in
+  let scheduler = Schedule.settingsOf (J.load (dir ++ "/scheduler/scheduler_config.json")) in
+  let sigmas = Schedule.sigmas scheduler settings.steps (patches * patches) in
+  T.scope (\(u : ()) ->
+    let t0 = monotonic () in
+    let dit = QwenDit.load (dir ++ "/transformer") dtype device in
+    let a = took "transformer loaded" t0 in
+    let condRope = QwenDit.rope dit (1, patches, patches) (T.size cond 1) in
+    let uncondRope = QwenDit.rope dit (1, patches, patches) (T.size uncond 1) in
+    let s = T.manualSeed settings.seed in
+    let start = T.cast dtype (Schedule.pack (T.to device (T.randn (1 :: 16 :: latentSize :: latentSize :: Nil)))) in
+    let run = Run {
+          dit = dit, condRope = condRope, uncondRope = uncondRope, cond = cond, uncond = uncond,
+          sigmas = sigmas, guided = Settings.cfg settings > 1.0, scale = Settings.cfg settings, runDtype = dtype, runDevice = device
+        }
+    in
+    let t1 = monotonic () in
+    let final = denoiseFrom run 0 settings.steps start in
+    let b = took (S.fromInt settings.steps ++ " steps") t1 in
+    T.keep (Schedule.unpack latentSize latentSize final))
+
+-- Images from latents, by the VAE in `dir`, (1, 3, H, W) in float32 on the CPU.
+@pub
+@terminating
+decodeWith : String -> Dtype -> Device -> Tensor -> Tensor ! {T.Torch, Fs, Console, Time, Abort, Mut}
+decodeWith dir dtype device latents =
+  if False then decodeWith dir dtype device latents else
+  T.scope (\(u : ()) ->
+    let t0 = monotonic () in
+    let vae = QwenVae.load (dir ++ "/vae") dtype device in
+    let a = took "VAE loaded" t0 in
+    let t1 = monotonic () in
+    let image = T.noGrad (\(v : ()) -> QwenVae.decode vae (QwenVae.denormalize vae (T.cast dtype latents))) in
+    let b = took "decoded" t1 in
+    T.keep (T.to T.Cpu (T.cast T.Float32 image)))
+
+-- One image of `prompt`, (1, 3, size, size) in [-1, 1], on the CPU.
+@pub
+@terminating
+generate : String -> String -> Settings -> Tensor ! {T.Torch, Fs, Console, Time, Abort, Mut}
+generate dir prompt settings =
+  if False then generate dir prompt settings else
+  let device = T.defaultDevice () in
+  -- bf16 on a GPU, as the weights are stored; float32 on a CPU, which has
+  -- no fast bf16 matrix products.
+  let dtype = if device == T.Cpu then T.Float32 else T.BFloat16 in
+  let guided = Settings.cfg settings > 1.0 in
+  let texts = prompts dir prompt settings dtype device guided in
+  let latents = sampleLatents dir settings dtype device (fst texts) (snd texts) in
+  decodeWith dir dtype device latents
+
+-- The `generate` command.
+@pub
+command : List String -> () ! {Console, Process, Fs, Time, Abort, Mut, Exn String}
+command args =
+  let dir = case args of { (d :: _) -> d; Nil -> "" } in
+  let out = case args of { (_ :: o :: _) -> o; _ -> "" } in
+  let prompt = case args of { (_ :: _ :: p :: _) -> p; _ -> "" } in
+  if dir == "" or out == "" or prompt == "" then
+    putStrLn "usage: idyll run . -- generate <weights dir> <out.png> <prompt> [size=1024] [steps=30] [cfg=4.0] [seed=0] [negative=...] [max_tokens=512]"
+  else
+    let settings = settingsOf (L.drop 3 args) in
+    T.run (\(u : ()) -> T.scope (\(v : ()) ->
+      let image = T.noGrad (\(w : ()) -> generate dir prompt settings) in
+      putStrLn (Images.savePng out 1 image)))
