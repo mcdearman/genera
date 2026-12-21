@@ -57,7 +57,8 @@ only a thin stopgap, in `src/Sys.idl`, until each one lands:
 | Reading and writing bytes (`readBytes`, `writeBytes`) | safetensors headers and labels, `serve`'s PNGs | `fopen`/`fread`/`fwrite` through `Std.Ffi` |
 | File metadata (size) | `collect` checks each converted photo | `stat` through the shell (`wc -c`) |
 | The current directory | `serve` | `getcwd(3)` through `Std.Ffi` |
-| An HTTP server (Meadow's `Std.Http`) | `serve` | none yet: `serve`'s routing and job store are ported and tested now, and the listener waits for `Std.Http` (or a socket binding) upstream |
+| An HTTP server (Meadow's `Std.Http`) | `serve` | `src/Http.idl`: HTTP/1.1 over C's sockets, one request per connection; bodies go to and from files in C, never through Idyll's arrays |
+| Copying bytes through arrays in linear time (`arrayFromList` and `Array.map` are quadratic) | `serve`'s pictures | see `Http` above; small headers and labels still go through arrays |
 
 ## Opaque definitions
 
@@ -101,8 +102,9 @@ and strings with many holes are built from parts.
    out, with the two Meadow tests that save tensors. A module that is part
    Torch moves the same way: its Torch-free part now, and the rest later.
 7. `Collect`: the `collect` command.
-8. `Server`: progress, job state, routing and the job runner. Only the
-   socket listener waits.
+8. `Server`: the whole of `serve`, on `Http`. One loop answers connections
+   and looks at the jobs every quarter second, where Meadow had a thread for
+   each.
 9. `Main.idl`: the commands ported so far. The Torch commands stay on
    `meadow run . --` until they move.
 
@@ -132,6 +134,15 @@ MeadowTorch's is now.
 - `serve`'s default `runner` becomes `idyll run --release . --`.
 - README, ROADMAP and `docs/app.md`: Idyll in place of Meadow.
 - Remove `Meadow.toml` and every `.mw`.
+
+## Known differences, until upstream fixes land
+
+- Idyll's `Std.Json` writes a float with six decimals (`4.000000`, and
+  `0.224999` for 0.225) where Meadow's writes the shortest form (`4.0`). In
+  `serve`'s JSON this is `progress` and `cfg`, which parse to the same
+  numbers, to within 1e-6. Reported upstream.
+- `serve` answers one request per connection (`Connection: close`) where
+  Meadow's kept connections alive. Clients reconnect, as the app does.
 
 ## Checking that function is identical
 

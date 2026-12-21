@@ -1,0 +1,329 @@
+-- Http: serving HTTP/1.1, the part of Meadow's `Std.Http` that `genera serve`
+-- uses, over C's sockets through `Std.Ffi`. Idyll has no `Std.Http` yet
+-- (requested upstream: docs/idyll-port.md); this goes when it comes.
+--
+-- Requests and responses are Meadow's but for their bodies, which never pass
+-- through Idyll's values: a request's body is written to a file as it comes
+-- in (`bodyFile`, read with `requestText`), and a response's is text or a
+-- file sent from C (`withFile`). Copying bytes through Idyll's arrays is
+-- quadratic in idyll 0.1.0-alpha (edge of 2026-12-20): minutes for a picture.
+-- Each response says `Content-Length` and `Connection: close`, and a
+-- connection carries one request. The loop that accepts connections is the
+-- server's own (`Server.serveLoop`), so that it can do other work between
+-- them: `waitFor` says whether one is waiting, within a time.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.Ffi as Ffi
+use Std.Ffi (Arg, Ptr)
+use Std.Bytes (stringToBytes, bytesToString, bytesLength, bytesConcat, bytesSlice)
+use Std.String as S
+use Std.Collections.List as L
+use Std.Tuple (fst, snd)
+use Std.Num.Nat as N
+use Sys as Sys
+
+-- --- requests and responses --------------------------------------------------
+
+-- What a client asked: `GET /search?q=x` is method "GET", path "/search" and
+-- query "q=x". Its body is in the file `bodyFile`.
+@pub
+record Request = { method : String, path : String, query : String, headers : List (String, String), bodyFile : String }
+
+-- What a server answered: `body`, then the file `file` if it names one.
+@pub
+record Response = { status : Int, headers : List (String, String), body : String, file : String }
+
+-- A response of `body`, said to be `contentType`.
+@pub
+response : Int -> String -> String -> Response
+response status contentType body = Response { status = status, headers = ("Content-Type", contentType) :: Nil, body = body, file = "" }
+
+@pub
+text : Int -> String -> Response
+text status body = response status "text/plain; charset=utf-8" body
+
+-- A body of JSON, as `Std.Json` writes it.
+@pub
+json : Int -> String -> Response
+json status body = response status "application/json" body
+
+-- The file at `path` (of `size` bytes), said to be `contentType`.
+@pub
+withFile : Int -> String -> String -> Int -> Response
+withFile status contentType path size = Response { status = status, headers = ("Content-Type", contentType) :: ("Content-Length", S.fromInt size) :: Nil, body = "", file = path }
+
+-- A request's body as text.
+@pub
+requestText : Request -> String ! Fs
+requestText r = case readToString (Request.bodyFile r) of
+  Ok t -> t
+  Err _ -> ""
+
+-- The phrase a status is said with, as IANA's registry gives it.
+@pub
+reason : Int -> String
+reason 200 = "OK"
+reason 201 = "Created"
+reason 202 = "Accepted"
+reason 204 = "No Content"
+reason 301 = "Moved Permanently"
+reason 302 = "Found"
+reason 304 = "Not Modified"
+reason 400 = "Bad Request"
+reason 401 = "Unauthorized"
+reason 403 = "Forbidden"
+reason 404 = "Not Found"
+reason 405 = "Method Not Allowed"
+reason 408 = "Request Timeout"
+reason 409 = "Conflict"
+reason 411 = "Length Required"
+reason 413 = "Content Too Large"
+reason 414 = "URI Too Long"
+reason 431 = "Request Header Fields Too Large"
+reason 500 = "Internal Server Error"
+reason 501 = "Not Implemented"
+reason 503 = "Service Unavailable"
+reason status =
+  if status >= 500 then "Server Error"
+  else if status >= 400 then "Client Error"
+  else if status >= 300 then "Redirection"
+  else "Success"
+
+-- The head of a response: its status line and headers, its body's length,
+-- and that the connection ends after it.
+headOf : Response -> String
+headOf r =
+  let lines = L.map (\(h : (String, String)) -> fst h ++ ": " ++ snd h ++ "\r\n") (Response.headers r) in
+  -- A file's response says its length among its headers.
+  let length = if Response.file r == "" then "Content-Length: " ++ S.fromInt (S.byteLength (Response.body r)) ++ "\r\n" else "" in
+  S.concatAll (("HTTP/1.1 " ++ S.fromInt (Response.status r) ++ " " ++ reason (Response.status r) ++ "\r\n") :: lines)
+    ++ length ++ "Connection: close\r\n\r\n"
+
+-- A header's name and value, from its line.
+headerOf : String -> List (String, String)
+headerOf line = case S.indexOf ":" line of
+  Just at -> (S.take line at, S.trim (S.drop line (at + 1))) :: Nil
+  Nothing -> Nil
+
+-- The first header of that name, whatever its case.
+@pub
+header : String -> List (String, String) -> Maybe String
+header name headers = case L.find (\(h : (String, String)) -> S.toLower (fst h) == S.toLower name) headers of
+  Just h -> Just (snd h)
+  Nothing -> Nothing
+
+-- A request from its head (with no blank line at its end) and the file its
+-- body is in.
+@pub
+parseRequest : String -> String -> Request
+parseRequest head bodyFile =
+  let lines = S.split "\r\n" head in
+  let first = case lines of
+        (l :: _) -> S.split " " l
+        Nil -> Nil
+  in
+  let target = case first of
+        (_ :: t :: _) -> t
+        _ -> "/"
+  in
+  let path = case S.indexOf "?" target of
+        Just at -> S.take target at
+        Nothing -> target
+  in
+  let query = case S.indexOf "?" target of
+        Just at -> S.drop target (at + 1)
+        Nothing -> ""
+  in
+  let method = case first of
+        (m :: _) -> m
+        Nil -> ""
+  in
+  Request { method = method, path = path, query = query, headers = L.concatMap headerOf (L.drop (N.fromInt 1) lines), bodyFile = bodyFile }
+
+-- --- sockets ---------------------------------------------------------------------
+
+-- The four numbers of an IPv4 address, or of `localhost`.
+addressOf : String -> Result String (List Int)
+addressOf "localhost" = Ok (127 :: 0 :: 0 :: 1 :: Nil)
+addressOf host =
+  let parts = L.filterMap S.toInt (S.split "." host) in
+  if L.length parts == 4 and L.all (\(n : Int) -> n >= 0 and n < 256) parts then Ok parts
+  else Err "${host} is not an IPv4 address"
+
+-- A socket listening on `host`'s `port`.
+@pub
+@terminating
+listen : String -> Int -> Result String Int ! {Process, Abort}
+listen host port =
+  if False then listen host port else
+  case addressOf host of
+    Err why -> Err why
+    Ok address ->
+      let fd = Sys.callInt "socket" (Arg.Int 2 :: Arg.Int 1 :: Arg.Int 0 :: Nil) in
+      if fd < 0 then Err "socket failed"
+      else
+        let reuse = Ffi.withBuffer 8 (\(p : Ptr) -> let w = Sys.ok (Ffi.writeInts p 4 (1 :: Nil)) in Sys.callInt "setsockopt" (Arg.Int fd :: Arg.Int 1 :: Arg.Int 2 :: Arg.Ptr p :: Arg.Int 4 :: Nil)) in
+        let sockaddr = L.append (2 :: 0 :: port / 256 :: port % 256 :: address) (0 :: 0 :: 0 :: 0 :: 0 :: 0 :: 0 :: 0 :: Nil) in
+        let bound = Ffi.withBuffer 16 (\(p : Ptr) -> let w = Sys.ok (Ffi.writeInts p 1 sockaddr) in Sys.callInt "bind" (Arg.Int fd :: Arg.Ptr p :: Arg.Int 16 :: Nil)) in
+        if bound != 0 then let c = close fd in Err "cannot bind ${host}:${S.fromInt port}"
+        else if Sys.callInt "listen" (Arg.Int fd :: Arg.Int 64 :: Nil) != 0 then let c = close fd in Err "cannot listen on ${host}:${S.fromInt port}"
+        else Ok fd
+
+@pub
+close : Int -> () ! {Process, Abort}
+close fd = let n = Sys.callInt "close" (Arg.Int fd :: Nil) in ()
+
+-- Is there something to read on `fd` (a connection to accept, on a listening
+-- socket), within `ms` milliseconds?
+@pub
+@terminating
+waitFor : Int -> Int -> Bool ! {Process, Abort}
+waitFor fd ms =
+  if False then waitFor fd ms else
+  Ffi.withBuffer 8 (\(p : Ptr) ->
+    let w = Sys.ok (Ffi.writeInts p 4 (fd :: Nil)) in
+    let v = Sys.ok (Ffi.writeInts (Ffi.offset p 4) 2 (1 :: 0 :: Nil)) in
+    Sys.callInt "poll" (Arg.Ptr p :: Arg.Int 1 :: Arg.Int ms :: Nil) > 0)
+
+-- The next connection on the listening socket `fd`.
+@pub
+accept : Int -> Result String Int ! {Process, Abort}
+accept fd =
+  let c = Sys.callInt "accept" (Arg.Int fd :: Arg.Int 0 :: Arg.Int 0 :: Nil) in
+  if c < 0 then Err "accept failed" else Ok c
+
+-- How many bytes came from `fd` into `p`, up to `n`: 0 once it has ended.
+receiveInto : Int -> Ptr -> Int -> Int ! {Process, Abort}
+receiveInto fd p n = let got = Sys.callInt "recv" (Arg.Int fd :: Arg.Ptr p :: Arg.Int n :: Arg.Int 0 :: Nil) in if got < 0 then 0 else got
+
+-- Where the blank line ending a head is among the `have` bytes at `p`.
+headEnd : Ptr -> Int -> Maybe Int ! {Process, Abort}
+headEnd p have =
+  let at = Sys.callPtr "memmem" (Arg.Ptr p :: Arg.Int have :: Arg.String "\r\n\r\n" :: Arg.Int 4 :: Nil) in
+  if Ffi.isNull at then Nothing else Just (Ffi.address at - Ffi.address p)
+
+-- Read from `fd` into the buffer `p` (of `size` bytes, `have` used) until
+-- the head has ended: the head's length and how many bytes came in all, or
+-- the status to refuse the request with.
+@terminating
+readHead : Int -> Ptr -> Int -> Int -> Result Int (Int, Int) ! {Process, Abort}
+readHead fd p size have =
+  case headEnd p have of
+    Just at -> Ok (at, have)
+    Nothing ->
+      if have >= size then Err 431
+      else
+        let got = receiveInto fd (Ffi.offset p have) (size - have) in
+        if got == 0 then Err 400 else readHead fd p size (have + got)
+
+-- Write `n` bytes at `p` to the open file `f`.
+put : Ptr -> Int -> Ptr -> () ! {Process, Abort}
+put p n f = if n <= 0 then () else let w = Sys.callInt "fwrite" (Arg.Ptr p :: Arg.Int 1 :: Arg.Int n :: Arg.Ptr f :: Nil) in ()
+
+-- Copy `left` more bytes of the body from `fd` to `f`, through `p` (of `size`
+-- bytes).
+@terminating
+spool : Int -> Ptr -> Int -> Ptr -> Int -> () ! {Process, Abort}
+spool fd p size f left =
+  if left <= 0 then ()
+  else
+    let got = receiveInto fd p (if left < size then left else size) in
+    if got == 0 then () else let u = put p got f in spool fd p size f (left - got)
+
+-- The request on the connection `fd`, its body written to `bodyFile`, taking
+-- a body of at most `maxBody` bytes: `Err` the status to refuse it with,
+-- and why.
+@pub
+@terminating
+readRequest : Int -> Int -> String -> Result (Int, String) Request ! {Process, Abort}
+readRequest fd maxBody bodyFile =
+  if False then readRequest fd maxBody bodyFile else
+  Ffi.withBuffer 65544 (\(p : Ptr) -> case readHead fd p 65536 0 of
+    Err status -> Err (status, if status == 431 then "the request's head is too long" else "the request ended early")
+    Ok (at, have) -> readBody fd p at have maxBody bodyFile)
+
+-- The rest of a request whose head is the first `at` of the `have` bytes at `p`.
+@terminating
+readBody : Int -> Ptr -> Int -> Int -> Int -> String -> Result (Int, String) Request ! {Process, Abort}
+readBody fd p at have maxBody bodyFile =
+  if False then readBody fd p at have maxBody bodyFile else
+  let r = parseRequest (Ffi.readText p at) bodyFile in
+  let length = case header "Content-Length" (Request.headers r) of
+        Just n -> (case S.toInt (S.trim n) of { Just k -> k; Nothing -> 0 - 1 })
+        Nothing -> 0
+  in
+  if length < 0 then Err (400, "a bad Content-Length")
+  else if length > maxBody then Err (413, "the body is larger than ${S.fromInt maxBody} bytes")
+  else
+    let f = Sys.callPtr "fopen" (Arg.String bodyFile :: Arg.String "wb" :: Nil) in
+    if Ffi.isNull f then Err (500, "cannot write " ++ bodyFile)
+    else
+      let early = have - at - 4 in
+      let first = if early < length then early else length in
+      let u = put (Ffi.offset p (at + 4)) first f in
+      let v = spool fd p 65536 f (length - first) in
+      let w = Sys.callInt "fclose" (Arg.Ptr f :: Nil) in
+      Ok r
+
+-- Send all `n` bytes at `p`, from `sent` on.
+@terminating
+sendFrom : Int -> Ptr -> Int -> Int -> () ! {Process, Abort}
+sendFrom fd p n sent =
+  if sent >= n then ()
+  else
+    -- MSG_NOSIGNAL: a client gone is an error here, not a signal.
+    let k = Sys.callInt "send" (Arg.Int fd :: Arg.Ptr (Ffi.offset p sent) :: Arg.Int (n - sent) :: Arg.Int 16384 :: Nil) in
+    if k <= 0 then () else sendFrom fd p n (sent + k)
+
+-- Send `t` (text, so no NUL in it), handed to C as it is: what is not sent
+-- at once is sent after.
+@terminating
+sendText : Int -> String -> () ! {Process, Abort}
+sendText fd t =
+  let n = S.byteLength t in
+  if n == 0 then ()
+  else
+    let k = Sys.callInt "send" (Arg.Int fd :: Arg.String t :: Arg.Int n :: Arg.Int 16384 :: Nil) in
+    if k <= 0 then () else sendText fd (S.drop t k)
+
+-- Send the rest of the open file `f`, through `p` (of `size` bytes).
+@terminating
+sendFile : Int -> Ptr -> Int -> Ptr -> () ! {Process, Abort}
+sendFile fd p size f =
+  let got = Sys.callInt "fread" (Arg.Ptr p :: Arg.Int 1 :: Arg.Int size :: Arg.Ptr f :: Nil) in
+  if got <= 0 then () else let u = sendFrom fd p got 0 in sendFile fd p size f
+
+-- Write `r` to the connection `fd`, and close it.
+@pub
+@terminating
+respond : Int -> Response -> () ! {Process, Abort}
+respond fd r =
+  if False then respond fd r else
+  let u = sendText fd (headOf r ++ Response.body r) in
+  let v =
+        if Response.file r == "" then ()
+        else
+          let f = Sys.callPtr "fopen" (Arg.String (Response.file r) :: Arg.String "rb" :: Nil) in
+          if Ffi.isNull f then ()
+          else let s = Ffi.withBuffer 65536 (\(p : Ptr) -> sendFile fd p 65536 f) in let c = Sys.callInt "fclose" (Arg.Ptr f :: Nil) in ()
+  in close fd
+
+-- --- tests -----------------------------------------------------------------------
+
+use Std.Test (assertEq)
+
+@test
+requestsAreParsed : () -> () ! Test
+requestsAreParsed () =
+  let r = parseRequest "POST /v1/jobs?x=1 HTTP/1.1\r\nHost: a\r\ncontent-length: 2" "body.json" in
+  let u1 = assertEq (Request.method r, Request.path r, Request.query r) ("POST", "/v1/jobs", "x=1") "the request line" in
+  let u2 = assertEq (header "Content-Length" (Request.headers r)) (Just "2") "headers, whatever their case" in
+  assertEq (Request.bodyFile r) "body.json" "the body's file"
+
+@test
+responsesHaveTheirLength : () -> () ! Test
+responsesHaveTheirLength () =
+  assertEq (headOf (json 201 "{}")) "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n" "the head"

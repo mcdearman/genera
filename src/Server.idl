@@ -1,0 +1,576 @@
+-- Server: Genera's generator over HTTP, for Genera's app (app/, docs/app.md).
+--
+--   idyll run . -- serve <weights dir> [port=8770] [host=127.0.0.1]
+--                         [edit=<Qwen-Image-Edit dir>] [state=runs/server]
+--                         [runner=meadow run . --]
+--
+-- A small JSON API: submit a job (generate an image from a prompt, or edit
+-- an image with an instruction), poll how it stands, fetch the image it made,
+-- list the jobs, cancel one. docs/app.md has the whole of it.
+--
+-- The server itself never touches the GPU. Each job runs as a command of its
+-- own, one at a time, `generate` or `edit` through `runner` (Genera's own
+-- commands, which run through Meadow until IdyllTorch is out), with its
+-- output written to the job's log, which is where its progress is read from.
+-- So the server answers at once while a job is running, a job that fails
+-- cannot take the server with it, and a job can be cancelled by stopping its
+-- process.
+--
+-- Everything about a job is a folder under `state/jobs/<id>/`, so the server
+-- can be restarted without losing what was made:
+--
+--   job.json     what was asked (kind, prompt, settings, source)
+--   run.sh       the command that runs it
+--   log.txt      its output
+--   started      present once it has started
+--   exit         its exit code, once it has ended
+--   cancelled    present if it was cancelled
+--   source.png   the picture an edit starts from
+--   result.png   the picture it made
+--
+-- `runner="python3 tools/genera_fake_job.py"` runs a stand-in that makes a
+-- placeholder picture in a few seconds without a GPU, for trying the server
+-- and the app anywhere.
+--
+-- Meadow's server answered connections on threads and scheduled jobs on one
+-- of its own. Here one loop does both (`serveLoop`): it answers a connection
+-- when one is waiting and looks at the jobs at least every quarter second,
+-- as Meadow's scheduler did. The HTTP is `Http`'s, a stopgap until Idyll has
+-- a `Std.Http`.
+
+-- A definition marked `@terminating` whose body starts `if False then <itself>
+-- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
+-- in docs/idyll-port.md.
+
+use Std.Json as Json
+use Std.String as S
+use Std.Bool (not)
+use Std.Bytes (stringToBytes, bytesLength)
+use Std.Collections.List as L
+use Std.Collections.Vector as V
+use Std.Collections.Vector (Vector)
+use Std.Fs (readToStringOr, tryReadDir)
+use Std.Sort as Sort
+use Std.Num.Nat as N
+use Std.Tuple (fst, snd)
+use Sys as Sys
+use Http as Http
+use Http (Request, Response)
+
+-- --- settings -----------------------------------------------------------------
+
+@pub
+record Config = { weights : String, edit : String, port : Int, host : String, state : String, runner : String, dir : String }
+
+optionOf : List String -> String -> String -> String
+optionOf options key fallback = case L.find (\(o : String) -> S.startsWith (key ++ "=") o) options of
+  Just o -> S.drop o (S.byteLength key + 1)
+  Nothing -> fallback
+
+intOr : Int -> String -> Int
+intOr fallback text = case S.toInt text of
+  Just n -> n
+  Nothing -> fallback
+
+portOf : List String -> Int
+portOf options = case L.find (\(o : String) -> not (S.contains "=" o)) options of
+  Just p -> intOr 8770 p
+  Nothing -> intOr 8770 (optionOf options "port" "")
+
+-- `path` from the root: the jobs' commands run from Genera's folder, and
+-- their files are named to them in full.
+absolute : String -> String -> String
+absolute dir path = if S.startsWith "/" path then path else dir ++ "/" ++ path
+
+@pub
+configOf : List String -> Config ! {Process, Abort}
+configOf args =
+  let options = L.drop (N.fromInt 1) args in
+  let dir = Sys.currentDir () in
+  Config {
+    weights = (case args of { (w :: _) -> w; Nil -> "" }),
+    edit = optionOf options "edit" "",
+    port = portOf options,
+    host = optionOf options "host" "127.0.0.1",
+    state = absolute dir (optionOf options "state" "runs/server"),
+    runner = optionOf options "runner" "meadow run . --",
+    dir = dir
+  }
+
+-- --- small helpers --------------------------------------------------------------
+
+-- `t` quoted for the shell: in single quotes, a single quote closed, escaped
+-- and opened again.
+@pub
+shellQuote : String -> String
+shellQuote t = Sys.quote t
+
+jsonText : Json.Json -> String -> String -> String
+jsonText j key fallback = case Json.get key j of
+  Just v -> (case Json.asString v of { Just s -> s; Nothing -> fallback })
+  Nothing -> fallback
+
+jsonInt : Json.Json -> String -> Int -> Int
+jsonInt j key fallback = case Json.get key j of
+  Just v -> (case Json.asInt v of { Just n -> n; Nothing -> fallback })
+  Nothing -> fallback
+
+jsonFloat : Json.Json -> String -> Float -> Float
+jsonFloat j key fallback = case Json.get key j of
+  Just v -> (case Json.asFloat v of { Just x -> x; Nothing -> fallback })
+  Nothing -> fallback
+
+object : List (String, Json.Json) -> Json.Json
+object fields = Json.jObject (V.fromList fields)
+
+error : Int -> String -> Response
+error status why = Http.json status (Json.render (object (("error", Json.jString why) :: Nil)))
+
+ok : Json.Json -> Response
+ok j = Http.json 200 (Json.render j)
+
+put : String -> String -> () ! Fs
+put path text = let r = writeString path text in ()
+
+add : String -> String -> () ! Fs
+add path text = let r = appendString path text in ()
+
+-- A job's id: when it was asked for, in milliseconds, so that ids sort in the
+-- order the jobs came, and a few random digits after.
+newId : () -> String ! Time
+newId u =
+  let ms = now () in
+  let tail = (monotonic () / 1000) % 100000 in
+  "j" ++ S.fromInt ms ++ "-" ++ S.fromInt tail
+
+-- A digit, `j`, `u` or `-`.
+idByte : UInt8 -> Bool
+idByte b = let c = toInt b in (c >= 48 and c <= 57) or c == 106 or c == 117 or c == 45
+
+-- Is `id` one of ours, and nothing that could name another folder?
+@pub
+goodId : String -> Bool
+goodId id = not (S.isEmpty id) and S.byteLength id < 64 and L.all idByte (arrayToList (stringToBytes id))
+
+-- --- jobs on disk ----------------------------------------------------------------
+
+jobsDir : Config -> String
+jobsDir cfg = cfg.state ++ "/jobs"
+
+jobDir : Config -> String -> String
+jobDir cfg id = jobsDir cfg ++ "/" ++ id
+
+uploadsDir : Config -> String
+uploadsDir cfg = cfg.state ++ "/uploads"
+
+nonEmpty : List String -> List String
+nonEmpty lines = L.filter (\(l : String) -> not (S.isEmpty (S.trim l))) lines
+
+-- What a line of the log says after its command's name.
+said : String -> String
+said t = case S.indexOf ": " t of
+  Just i -> S.drop t (i + 2)
+  Nothing -> t
+
+-- The highest step a line says, or `most`.
+stepOf : Int -> String -> Int
+stepOf most l =
+  if S.startsWith "step " l then
+    (case S.split "/" (S.drop l 5) of
+      (first :: _) -> (case S.toInt (S.trim first) of { Just n -> if n > most then n else most; Nothing -> most })
+      Nil -> most)
+  else most
+
+hasLine : List String -> String -> Bool
+hasLine lines what = L.any (\(l : String) -> S.startsWith what l) lines
+
+-- How far along a log is, from 0 to 1, as it says.
+fractionOf : List String -> Int -> Float
+fractionOf lines total =
+  let stepped = L.foldl stepOf 0 lines in
+  if hasLine lines "decoded" then 1.0
+  else if hasLine lines "VAE loaded" then 0.95
+  else if stepped > 0 then 0.15 + 0.75 * toFloat stepped / toFloat total
+  else if hasLine lines "transformer loaded" then 0.15
+  else if hasLine lines "prompt" then 0.1
+  else if hasLine lines "text encoder loaded" then 0.08
+  else if hasLine lines "tokenizer" then 0.02
+  else 0.0
+
+lastOf : List String -> String
+lastOf lines = case L.reverse lines of
+  (l :: _) -> l
+  Nil -> ""
+
+-- What a job's log says of its progress: how far along it is, from 0 to 1,
+-- and the last thing it said. Generation loads the text encoder, the
+-- transformer and the VAE in turn and says "step N" every few steps; the
+-- loading is put at the first 15%, the steps from there to 90%, and decoding
+-- after.
+@pub
+progressOf : String -> Int -> (Float, String)
+progressOf log steps =
+  let ours = L.filter (\(l : String) -> S.startsWith "generate: " l or S.startsWith "edit: " l) (L.map S.trim (nonEmpty (S.lines log))) in
+  let lines = L.map said ours in
+  let p = fractionOf lines (if steps > 0 then steps else 30) in
+  (if p > 1.0 then 1.0 else p, lastOf lines)
+
+@terminating
+stateOf : Config -> String -> String ! Fs
+stateOf cfg id =
+  if False then stateOf cfg id else
+  let d = jobDir cfg id in
+  if exists (d ++ "/cancelled") then "cancelled"
+  else if exists (d ++ "/exit") then
+    (if S.trim (readToStringOr "1" (d ++ "/exit")) == "0" and exists (d ++ "/result.png") then "done" else "failed")
+  else if exists (d ++ "/started") then "running"
+  else "queued"
+
+-- The last few lines of a log that are not progress: why a job failed.
+failureOf : String -> String
+failureOf log =
+  let lines = nonEmpty (S.lines log) in
+  let n = L.length lines in
+  S.join "\n" (L.drop (N.fromInt (if n > 6 then n - 6 else 0)) lines)
+
+askedOf : Config -> String -> Json.Json ! Fs
+askedOf cfg id = case Json.parse (readToStringOr "{}" (jobDir cfg id ++ "/job.json")) of
+  Ok j -> j
+  Err _ -> object Nil
+
+-- What a job asked for, of the fields the API shows.
+picked : Json.Json -> List (String, Json.Json)
+picked asked =
+  L.filterMap
+    (\(key : String) -> case Json.get key asked of { Just v -> Just (key, v); Nothing -> Nothing })
+    ("kind" :: "prompt" :: "size" :: "steps" :: "cfg" :: "seed" :: "source_job" :: "created" :: Nil)
+
+-- A job as the API shows it, from its state, what it asked and its log.
+shown : String -> String -> Json.Json -> String -> Json.Json
+shown id state asked log =
+  let pr = progressOf log (jsonInt asked "steps" 30) in
+  let progress = if state == "done" then 1.0 else if state == "queued" then 0.0 else fst pr in
+  let stage = if state == "running" then snd pr else state in
+  let head = ("id", Json.jString id) :: ("state", Json.jString state) :: ("progress", Json.Json.Float progress) :: ("stage", Json.jString stage) :: Nil in
+  let result = if state == "done" then Json.jString ("/v1/jobs/" ++ id ++ "/result.png") else Json.jNull () in
+  let failure = if state == "failed" then Json.jString (failureOf log) else Json.jNull () in
+  object (L.append head (L.append (picked asked) (("result", result) :: ("error", failure) :: Nil)))
+
+@terminating
+jobJson : Config -> String -> Json.Json ! Fs
+jobJson cfg id =
+  if False then jobJson cfg id else
+  shown id (stateOf cfg id) (askedOf cfg id) (readToStringOr "" (jobDir cfg id ++ "/log.txt"))
+
+-- Each id's job, as the API shows it.
+jobsJson : Config -> List String -> List Json.Json ! Fs
+jobsJson cfg Nil = Nil
+jobsJson cfg (id :: rest) = jobJson cfg id :: jobsJson cfg rest
+
+ids : Config -> List String ! Fs
+ids cfg = Sort.sortBy S.compare (L.filter goodId (tryReadDir (jobsDir cfg)))
+
+-- Newest first.
+jobIds : Config -> List String ! Fs
+jobIds cfg = L.reverse (ids cfg)
+
+-- --- running jobs ----------------------------------------------------------------
+
+-- The command line of a job, from what was asked.
+@pub
+commandOf : Config -> String -> Json.Json -> String
+commandOf cfg id asked =
+  let d = jobDir cfg id in
+  let common = "steps=" ++ S.fromInt (jsonInt asked "steps" 30) ++ " cfg=${jsonFloat asked "cfg" 4.0} seed=" ++ S.fromInt (jsonInt asked "seed" 0) in
+  let prompt = shellQuote (jsonText asked "prompt" "") in
+  if jsonText asked "kind" "generate" == "edit" then
+    S.join " " (cfg.runner :: "edit" :: shellQuote cfg.edit :: shellQuote (d ++ "/source.png") :: shellQuote (d ++ "/result.png") :: prompt :: common :: Nil)
+  else
+    S.join " " (cfg.runner :: "generate" :: shellQuote cfg.weights :: shellQuote (d ++ "/result.png") :: prompt :: ("size=" ++ S.fromInt (jsonInt asked "size" 1024)) :: common :: Nil)
+
+-- The script that runs a job: it says its pid, runs the command into the log,
+-- and says its exit code.
+scriptOf : Config -> String -> String -> String
+scriptOf cfg d command =
+  S.concatAll (
+    ("cd " ++ shellQuote cfg.dir ++ "\n")
+      :: ("echo $$ > " ++ shellQuote (d ++ "/pid") ++ "\n")
+      :: (command ++ " > " ++ shellQuote (d ++ "/log.txt") ++ " 2>&1\n")
+      :: ("echo $? > " ++ shellQuote (d ++ "/exit") ++ "\n")
+      :: Nil)
+
+-- Starts job `id` and returns at once: the job runs in a session of its own
+-- (`setsid`), so that cancelling it stops all of it, and it writes its exit
+-- code when it ends.
+@terminating
+startJob : Config -> String -> () ! {Console, Process, Fs, Time, Abort}
+startJob cfg id =
+  if False then startJob cfg id else
+  let d = jobDir cfg id in
+  let u1 = put (d ++ "/run.sh") (scriptOf cfg d (commandOf cfg id (askedOf cfg id))) in
+  let u2 = put (d ++ "/started") "" in
+  let u3 = putStrLn ("serve: start " ++ id) in
+  case Sys.run "sh" ("-c" :: ("setsid sh " ++ shellQuote (d ++ "/run.sh") ++ " > /dev/null 2>&1 < /dev/null &") :: Nil) of
+    Ok _ -> ()
+    Err why -> let v = add (d ++ "/log.txt") ("serve: cannot start: " ++ why ++ "\n") in put (d ++ "/exit") "1"
+
+-- Is the process `pid` names still there?
+@terminating
+alive : String -> Bool ! {Process, Fs, Time, Abort}
+alive pid =
+  if False then alive pid else
+  if S.isEmpty pid then False
+  else case Sys.run "kill" ("-0" :: pid :: Nil) of
+    Ok (code, _, _) -> code == 0
+    Err _ -> False
+
+-- A job said to be running whose process is gone without writing its exit
+-- code (killed, or the machine restarted) has failed.
+@terminating
+reap : Config -> String -> () ! {Console, Process, Fs, Time, Abort}
+reap cfg id =
+  if False then reap cfg id else
+  let d = jobDir cfg id in
+  -- The process writes its pid as it starts: give it a moment to.
+  let u = if S.isEmpty (S.trim (readToStringOr "" (d ++ "/pid"))) then sleep 1000 else () in
+  if exists (d ++ "/exit") or alive (S.trim (readToStringOr "" (d ++ "/pid"))) then ()
+  else
+    let v = add (d ++ "/log.txt") "\nserve: the job's process ended without an exit code\n" in
+    let w = putStrLn ("serve: " ++ id ++ " lost") in
+    put (d ++ "/exit") "1"
+
+-- The first of `ids` in `state`.
+firstIn : Config -> String -> List String -> Maybe String ! Fs
+firstIn cfg state Nil = Nothing
+firstIn cfg state (id :: rest) = if stateOf cfg id == state then Just id else firstIn cfg state rest
+
+-- One look at the jobs: the one running is checked on, or the next queued
+-- one started. `said` is the job the last look found, so that each job's end
+-- is said once; the answer is the one this look found.
+@pub
+@terminating
+schedule : Config -> String -> String ! {Console, Process, Fs, Time, Abort}
+schedule cfg said =
+  if False then schedule cfg said else
+  let all = ids cfg in
+  let next = case firstIn cfg "running" all of
+        Just id -> let u = reap cfg id in id
+        Nothing -> (case firstIn cfg "queued" all of { Just id -> let u = startJob cfg id in id; Nothing -> "" })
+  in
+  let v = if said != "" and next != said then putStrLn ("serve: " ++ said ++ " " ++ stateOf cfg said) else () in
+  next
+
+-- --- the API -----------------------------------------------------------------------
+
+health : Config -> Json.Json
+health cfg =
+  let kinds = if S.isEmpty cfg.edit then Json.jString "generate" :: Nil else Json.jString "generate" :: Json.jString "edit" :: Nil in
+  object (
+    ("name", Json.jString "genera")
+      :: ("version", Json.jString "0.1.0")
+      :: ("kinds", Json.jArray (V.fromList kinds))
+      :: ("mock", Json.jBool (S.contains "fake" cfg.runner))
+      :: Nil)
+
+-- Why a new job cannot be taken, if it cannot.
+refusal : Config -> String -> String -> Int -> String -> String -> Maybe String
+refusal cfg kind prompt size sourceJob upload =
+  if kind != "generate" and kind != "edit" then Just ("unknown kind `" ++ kind ++ "`: generate or edit")
+  else if S.isEmpty (S.trim prompt) then Just "the prompt is empty"
+  else if size % 16 != 0 or size < 256 or size > 2048 then Just ("size " ++ S.fromInt size ++ " is not a multiple of 16 from 256 to 2048")
+  else if kind == "edit" and S.isEmpty cfg.edit then Just "this server has no edit weights (serve ... edit=<dir>)"
+  else if kind == "edit" and S.isEmpty sourceJob and S.isEmpty upload then Just "an edit needs source_job or source_upload"
+  else Nothing
+
+-- The picture an edit starts from.
+sourceOf : Config -> String -> String -> String -> Result String String ! Fs
+sourceOf cfg kind sourceJob upload =
+  if kind != "edit" then Ok ""
+  else if not (S.isEmpty sourceJob) then
+    (if goodId sourceJob and exists (jobDir cfg sourceJob ++ "/result.png") then Ok (jobDir cfg sourceJob ++ "/result.png")
+     else Err ("job " ++ sourceJob ++ " has no result"))
+  else if goodId upload and exists (uploadsDir cfg ++ "/" ++ upload ++ ".png") then Ok (uploadsDir cfg ++ "/" ++ upload ++ ".png")
+  else Err ("no upload " ++ upload)
+
+-- What job.json keeps of what was asked.
+askedFields : Json.Json -> String -> String -> Int -> String -> Int -> List (String, Json.Json)
+askedFields asked kind prompt size sourceJob created =
+  let fields =
+        ("kind", Json.jString kind) :: ("prompt", Json.jString prompt) :: ("size", Json.jInt size)
+          :: ("steps", Json.jInt (jsonInt asked "steps" 30)) :: ("cfg", Json.Json.Float (jsonFloat asked "cfg" 4.0))
+          :: ("seed", Json.jInt (jsonInt asked "seed" 0)) :: ("created", Json.jInt created) :: Nil
+  in
+  if S.isEmpty sourceJob then fields else L.append fields (("source_job", Json.jString sourceJob) :: Nil)
+
+-- A new job, its folder written.
+@terminating
+create : Config -> Json.Json -> String -> String -> Response ! {Fs, Time}
+create cfg asked kind from =
+  if False then create cfg asked kind from else
+  let id = newId () in
+  let d = jobDir cfg id in
+  let u = createDirAll d in
+  let v = if kind == "edit" then let c = copy from (d ++ "/source.png") in () else () in
+  let fields = askedFields asked kind (jsonText asked "prompt" "") (jsonInt asked "size" 1024) (jsonText asked "source_job" "") (now () / 1000) in
+  let w = put (d ++ "/job.json") (Json.render (object fields)) in
+  Http.json 201 (Json.render (jobJson cfg id))
+
+-- Takes a new job from a request's JSON body.
+@terminating
+submit : Config -> String -> Response ! {Fs, Time}
+submit cfg body =
+  if False then submit cfg body else
+  case Json.parse body of
+    Err why -> error 400 ("the body is not JSON: " ++ why)
+    Ok asked ->
+      let kind = jsonText asked "kind" "generate" in
+      let sourceJob = jsonText asked "source_job" "" in
+      let upload = jsonText asked "source_upload" "" in
+      case refusal cfg kind (jsonText asked "prompt" "") (jsonInt asked "size" 1024) sourceJob upload of
+        Just why -> error 400 why
+        Nothing -> (case sourceOf cfg kind sourceJob upload of { Err why -> error 400 why; Ok from -> create cfg asked kind from })
+
+@terminating
+cancel : Config -> String -> Response ! {Process, Fs, Time, Abort}
+cancel cfg id =
+  if False then cancel cfg id else
+  let d = jobDir cfg id in
+  let state = stateOf cfg id in
+  let u =
+        if state == "queued" then let v = put (d ++ "/cancelled") "" in put (d ++ "/exit") "143"
+        else if state == "running" then
+          let v = put (d ++ "/cancelled") "" in
+          let pid = S.trim (readToStringOr "" (d ++ "/pid")) in
+          if S.isEmpty pid then () else let k = Sys.run "kill" ("-TERM" :: "--" :: ("-" ++ pid) :: Nil) in ()
+        else ()
+  in
+  ok (jobJson cfg id)
+
+png : String -> Response ! {Process, Abort}
+png path = case Sys.fileSize path of
+  Ok size -> Http.withFile 200 "image/png" path size
+  Err why -> error 404 why
+
+-- An upload: the request's body, already in its file, moved into place.
+@terminating
+upload : Config -> String -> Response ! {Process, Fs, Time, Abort}
+upload cfg body =
+  if False then upload cfg body else
+  let size = case Sys.fileSize body of { Ok n -> n; Err _ -> 0 } in
+  if size < 8 then error 400 "the body is not a PNG"
+  else
+    let id = "u" ++ S.drop (newId ()) 1 in
+    let u = createDirAll (uploadsDir cfg) in
+    case rename body (uploadsDir cfg ++ "/" ++ id ++ ".png") of
+      Ok _ -> Http.json 201 (Json.render (object (("id", Json.jString id) :: Nil)))
+      Err why -> error 500 why
+
+-- The answer to a request about the job `id`.
+@terminating
+aboutJob : Config -> String -> Int -> String -> String -> Response ! {Process, Fs, Time, Abort}
+aboutJob cfg m n id what =
+  if False then aboutJob cfg m n id what else
+  if not (goodId id and exists (jobDir cfg id)) then error 404 ("no job " ++ id)
+  else if m == "GET" and n == 3 then ok (jobJson cfg id)
+  else if m == "DELETE" and n == 3 then cancel cfg id
+  else if m == "GET" and what == "result.png" then png (jobDir cfg id ++ "/result.png")
+  else if m == "GET" and what == "source.png" then png (jobDir cfg id ++ "/source.png")
+  else if m == "GET" and what == "log" then Http.text 200 (readToStringOr "" (jobDir cfg id ++ "/log.txt"))
+  else error 404 ("no such endpoint: " ++ m)
+
+@pub
+@terminating
+route : Config -> Request -> Response ! {Process, Fs, Time, Abort}
+route cfg r =
+  if False then route cfg r else
+  let parts = V.fromList (L.filter (\(p : String) -> not (S.isEmpty p)) (S.split "/" (Request.path r))) in
+  let n = V.len parts in
+  let m = Request.method r in
+  let nowhere = "no such endpoint: " ++ m ++ " " ++ Request.path r in
+  if V.getOr "" parts 0 != "v1" then error 404 nowhere
+  else if m == "GET" and n == 2 and V.getOr "" parts 1 == "health" then ok (health cfg)
+  else if m == "GET" and n == 2 and V.getOr "" parts 1 == "jobs" then ok (object (("jobs", Json.jArray (V.fromList (jobsJson cfg (jobIds cfg)))) :: Nil))
+  else if m == "POST" and n == 2 and V.getOr "" parts 1 == "jobs" then submit cfg (Http.requestText r)
+  else if m == "POST" and n == 2 and V.getOr "" parts 1 == "uploads" then upload cfg (Request.bodyFile r)
+  else if V.getOr "" parts 1 != "jobs" or n < 3 or n > 4 then error 404 nowhere
+  else aboutJob cfg m n (V.getOr "" parts 2) (V.getOr "" parts 3)
+
+-- --- serving -------------------------------------------------------------------------
+
+-- Uploads are whole pictures: up to 32 MiB.
+maxBody : Int
+maxBody = 33554432
+
+-- The answer to `r`: a 500 if it could not be made, why said in the
+-- server's log.
+routed : Config -> Request -> Response ! {Console, Process, Fs, Time}
+routed cfg r = handle route cfg r with
+  abort why k -> let u = putErr ("serve: " ++ why ++ "\n") in Http.text 500 "the request failed: the server's log says why\n"
+
+-- Answer one connection; a request that cannot be routed is a 500.
+@terminating
+answer : Config -> Int -> () ! {Console, Process, Fs, Time, Abort}
+answer cfg c =
+  if False then answer cfg c else
+  let bodyFile = cfg.state ++ "/request-" ++ S.fromInt (monotonic ()) ++ ".body" in
+  let u = case Http.readRequest c maxBody bodyFile of
+        Err (status, why) -> Http.respond c (Http.text status (why ++ "\n"))
+        Ok r -> Http.respond c (routed cfg r)
+  in
+  if exists bodyFile then let v = removeFile bodyFile in () else ()
+
+-- Answer connections on `fd` as they come, and look at the jobs at least
+-- every quarter of a second (`last` is when they were last looked at, `said`
+-- what was found), until the program is stopped.
+serveLoop : Config -> Int -> Int -> String -> () ! {Console, Process, Fs, Time, Abort, Div}
+serveLoop cfg fd last said =
+  let waiting = Http.waitFor fd 250 in
+  let u = if waiting then (case Http.accept fd of { Ok c -> answer cfg c; Err why -> putStrLn ("serve: " ++ why) }) else () in
+  if monotonic () - last >= 250000000 then serveLoop cfg fd (monotonic ()) (schedule cfg said)
+  else serveLoop cfg fd last said
+
+-- The `serve` command.
+@pub
+command : List String -> () ! {Console, Process, Fs, Time, Abort, Div}
+command args =
+  let cfg = configOf args in
+  if S.isEmpty cfg.weights then
+    putStrLn "usage: idyll run . -- serve <weights dir> [port] [host=127.0.0.1] [edit=<Qwen-Image-Edit dir>] [state=runs/server] [runner=meadow run . --]"
+  else
+    let u = createDirAll (jobsDir cfg) in
+    case Http.listen cfg.host cfg.port of
+      Err why -> abort ("serve: cannot listen on " ++ cfg.host ++ ":" ++ S.fromInt cfg.port ++ ": " ++ why)
+      Ok fd ->
+        let v = putStrLn ("serve: jobs in " ++ cfg.state ++ ", run by `" ++ cfg.runner ++ "`; http://" ++ cfg.host ++ ":" ++ S.fromInt cfg.port ++ "/v1/health") in
+        serveLoop cfg fd 0 ""
+
+-- --- tests ------------------------------------------------------------------------
+
+use Std.Test (assertEq, assertTrue)
+
+@test
+quotesForTheShell : () -> () ! Test
+quotesForTheShell () =
+  let u = assertEq (shellQuote "a fox") "'a fox'" "plain" in
+  assertEq (shellQuote "it's") "'it'\\''s'" "a quote"
+
+@test
+readsProgressFromTheLog : () -> () ! Test
+readsProgressFromTheLog () =
+  let log = "generate: tokenizer (1 ms)\ngenerate: text encoder loaded (3 s)\ngenerate: prompt: 12 tokens\ngenerate: transformer loaded (30 s)\ngenerate: step 10\n" in
+  let pr = progressOf log 20 in
+  let u = assertEq (snd pr) "step 10" "the stage" in
+  assertTrue (fst pr > 0.5 and fst pr < 0.6) "the fraction"
+
+@test
+progressEndsAtDecoding : () -> () ! Test
+progressEndsAtDecoding () =
+  let pr = progressOf "generate: step 30\ngenerate: VAE loaded\ngenerate: decoded (2 s)\n" 30 in
+  assertTrue (fst pr == 1.0) "decoded is done"
+
+@test
+idsNameNoOtherFolder : () -> () ! Test
+idsNameNoOtherFolder () =
+  let u = assertTrue (goodId "j1734600000000-12345") "an id" in
+  let v = assertTrue (not (goodId "../etc")) "a path" in
+  assertTrue (not (goodId "")) "nothing"

@@ -5,6 +5,7 @@
 -- Meadow, `meadow run . -- <command> ...`, until IdyllTorch is out.
 --
 --   idyll run . -- collect configs/collect-openimages.json   build the photo dataset
+--   idyll run . -- serve <weights dir> [port] [key=value...]   the generator over HTTP, for the app (docs/app.md)
 --   idyll run . -- tokens <tokenizer dir> <text>             Qwen2 token ids of a text
 
 use Std.Collections.Vector as V
@@ -14,14 +15,15 @@ use Std.Collections.List as L
 use Std.Time as Time
 use Bpe as Bpe
 use Collect as Collect
+use Server as Server
 
 usage : String
-usage = "usage: idyll run . -- collect <config.json> | tokens <tokenizer dir> <text>"
+usage = "usage: idyll run . -- collect <config.json> | serve <weights dir> [port] [key=value...] | tokens <tokenizer dir> <text>"
 
 -- The commands that still run through Meadow.
 onMeadow : List String
 onMeadow = #[
-  "train", "rl", "sample", "classes", "generate", "edit-tasks", "edit", "serve", "captions",
+  "train", "rl", "sample", "classes", "generate", "edit-tasks", "edit", "captions",
   "tokenize", "latents", "train-t2i", "t2i", "t2i-params", "text-model", "text-check"
 ]
 
@@ -38,10 +40,11 @@ tokens args =
         (ids, encoding) ->
           putStrLn "${showIds ids}\n(loaded in ${Time.formatNanos loading}, encoded in ${Time.formatNanos encoding})"
 
-command : Vector String -> () ! {Console, Process, Fs, Time, Abort}
+command : Vector String -> () ! {Console, Process, Fs, Time, Abort, Div}
 command args =
   let name = V.getOr "" args 0 in
   if name == "collect" then Collect.collect (V.getOr "" args 1)
+  else if name == "serve" then Server.command (V.toList (V.drop args 1))
   else if name == "tokens" then tokens args
   else if L.any (\(c : String) -> c == name) onMeadow then
     abort "`${name}` is not ported to Idyll yet: run it with `meadow run . -- ${name} ...` (docs/idyll-port.md)"
