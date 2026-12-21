@@ -9,9 +9,8 @@
 -- of its tensors' bytes: one copy of the file with `tail`, so the bytes never
 -- pass through Idyll.
 --
--- Still in Meadow until IdyllTorch is out (docs/idyll-port.md): `save`,
--- which has the binding's `saveWeights` write tensors and then adds the
--- metadata with `withMetadata`, and `writeF32`, a tensor's values as a part.
+-- `save` has the binding's `saveWeights` write the tensors, from C, and adds
+-- the string metadata, which `saveWeights` cannot write, with `withMetadata`.
 
 -- A definition marked `@terminating` whose body starts `if False then <itself>
 -- else` is kept opaque, a stopgap for an idyll bug: see "Opaque definitions"
@@ -29,6 +28,9 @@ use Std.Tuple (fst, snd)
 use Std.Num.Nat as N
 use Sys as Sys
 use Sys (quote, shell)
+use Std.Exn (Exn, throw, toResult)
+use Torch as T
+use Torch (Tensor, Dtype)
 
 -- A tensor to write: its name, its dtype as safetensors spells it ("F32",
 -- "I64", "U8"), its shape, and the file holding its bytes, row-major,
@@ -119,6 +121,34 @@ write path metadata entries =
   let v = shell "cat ${quote head} ${parts} > ${quote "${path}.tmp"} && mv ${quote "${path}.tmp"} ${quote path} && rm -f ${quote head} ${parts}" in
   ()
 
+-- Write a float tensor's values to `part` as 32-bit floats, from C.
+@pub
+writeF32 : String -> Tensor -> () ! {T.Torch, Fs, Time, Abort}
+writeF32 part t =
+  let bare = part ++ ".weights" in
+  let u = T.scope (\(v : ()) -> T.saveWeights bare (("t", T.cast T.Float32 (T.to T.Cpu t)) :: Nil)) in
+  -- The tensor's bytes are what follows the header.
+  let h = headerOf bare in
+  let x = shell ("tail -c +" ++ S.fromInt (9 + fst h) ++ " " ++ quote bare ++ " > " ++ quote part ++ " && rm -f " ++ quote bare) in
+  ()
+
+-- Each named tensor as float32, as `save` writes it.
+asFloat32 : List (String, Tensor) -> List (String, Tensor) ! T.Torch
+asFloat32 Nil = Nil
+asFloat32 ((name, t) :: rest) = (name, T.cast T.Float32 t) :: asFloat32 rest
+
+-- Save named tensors to `path` as float32, with string `metadata`. The file
+-- is written beside `path` and renamed over it, so one being replaced is
+-- never left half written.
+@pub
+@terminating
+save : String -> List (String, String) -> List (String, Tensor) -> () ! {T.Torch, Fs, Time, Abort}
+save path metadata named =
+  if False then save path metadata named else
+  let bare = path ++ ".weights" in
+  let u = T.scope (\(v : ()) -> T.saveWeights bare (asFloat32 named)) in
+  withMetadata bare metadata path
+
 -- The header of the safetensors file at `path`: its length, and its JSON.
 -- Only the header is read: its 8-byte length with `head`, then that many
 -- bytes with `tail | head`, so that a 100 MB shard is never read whole to
@@ -184,8 +214,6 @@ metadataOf path = if False then metadataOf path else case Json.get "__metadata__
 
 -- --- tests -------------------------------------------------------------------
 --
--- Meadow's `whatIsSavedIsReadBack` and `savingAgainReplacesTheFileAndItsMetadata`
--- save tensors, and move here with `save`.
 
 use Std.Test (assertEq)
 
@@ -218,3 +246,50 @@ metadataIsReplaced () =
   let u1 = assertEq (metadataOf "${dir}/n.safetensors", exists "${dir}/m.safetensors") (("step", "2") :: Nil, False) "the new metadata, and the source gone" in
   let bytes = L.map toInt (arrayToList (ok (Sys.readBytes "${dir}/n.safetensors"))) in
   assertEq (L.drop (N.fromInt (L.length bytes - 4)) bytes) (9 :: 8 :: 7 :: 6 :: Nil) "the tensor's bytes, kept"
+
+lf : List Float -> List Float
+lf xs = xs
+
+li : List Int -> List Int
+li xs = xs
+
+torch : {a : Type} -> ((u : ()) -> a ! {T.Torch, Fs, Time, Abort}) -> Result String a ! {Process, Fs, Time, Abort}
+torch body = toResult (\(u : ()) -> T.run (\(v : ()) -> T.scope body))
+
+@test
+whatIsSavedIsReadBack : () -> () ! {Test, Process, Fs, Time, Abort}
+whatIsSavedIsReadBack () =
+  let start = Sys.fromStart () in
+  let dir = "target/test-safetensors" in
+  let u = createDirAll dir in
+  let path = dir ++ "/t.safetensors" in
+  let got = torch (\(v : ()) ->
+        let w0 = save path (("step", "12") :: Nil) (("a", T.fromFloats (li #[2, 2]) (lf #[1.0, 2.5, 0.0 - 3.0, 4.0])) :: ("b", T.fromFloats (li #[3]) (lf #[0.5, 0.25, 0.125])) :: Nil) in
+        let w = T.openWeights path in
+        let answer = (T.weightNames w, T.shape (T.weight w "a"), T.toFloats (T.weight w "a"), T.toFloats (T.weight w "b")) in
+        let c = T.closeWeights w in
+        answer)
+  in
+  let u1 = assertEq got (Ok (#["a", "b"], li #[2, 2], lf #[1.0, 2.5, 0.0 - 3.0, 4.0], lf #[0.5, 0.25, 0.125])) "names, shapes and values" in
+  assertEq (metadataOf path) (("step", "12") :: Nil) "metadata"
+
+@test
+savingAgainReplacesTheFileAndItsMetadata : () -> () ! {Test, Process, Fs, Time, Abort}
+savingAgainReplacesTheFileAndItsMetadata () =
+  let start = Sys.fromStart () in
+  let dir = "target/test-safetensors" in
+  let u = createDirAll dir in
+  let path = dir ++ "/again.safetensors" in
+  let got = torch (\(v : ()) ->
+        let w0 = save path (("step", "1") :: ("format", "x") :: Nil) (("a", T.fromFloats (li #[3]) (lf #[1.0, 2.0, 3.0])) :: Nil) in
+        -- Integers are saved as float32, as they always were.
+        let w1 = save path (("step", "2") :: Nil) (("a", T.fromInts (li #[2]) (li #[7, 8])) :: ("b", T.zeros (li #[2, 2])) :: Nil) in
+        let w2 = save (dir ++ "/bare.safetensors") Nil (("c", T.ones (li #[1])) :: Nil) in
+        let w = T.openWeights path in
+        let answer = (T.weightNames w, T.dtype (T.storedWeight w "a") == T.Float32, T.toFloats (T.weight w "a")) in
+        let c = T.closeWeights w in
+        answer)
+  in
+  let u1 = assertEq got (Ok (#["a", "b"], True, lf #[7.0, 8.0])) "the second file" in
+  let u2 = assertEq (metadataOf path) (("step", "2") :: Nil) "its metadata" in
+  assertEq (metadataOf (dir ++ "/bare.safetensors")) Nil "and none"
